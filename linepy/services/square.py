@@ -1045,27 +1045,25 @@ class SquareService(ServiceBase):
     def deleteOtherFromSquare(
         self, sid: str, pid: str
     ) -> Any:
-        """Kick out member for square."""
+        """Kick out member for square (sid=squareMid, pid=squareMemberMid).
+
+        Membership-state update is how a kick is expressed over this RPC:
+        fetch the member's current revision (required for the optimistic
+        lock) and push KICK_OUT(5) as its new membershipState.
+        """
         UPDATE_PREF_ATTRS = []
-        UPDATE_ATTRS = [5]
-        MEMBERSHIP_STATE = 5
-        getSquareMemberResp = self.getSquareMember(pid)
-        squareMember = self.client.checkAndGetValue(
-            getSquareMemberResp, "squareMember", 1
-        )
-        squareMemberRevision = self.client.checkAndGetValue(squareMember, "revision", 9)
-        if isinstance(squareMemberRevision, int):
-            revision = squareMemberRevision
-            return self.updateSquareMember(
-                UPDATE_ATTRS,
-                UPDATE_PREF_ATTRS,
-                pid,
-                sid,
-                revision,
-                membershipState=MEMBERSHIP_STATE,
-            )
-        raise ValueError(
-            f"squareMemberRevision is not a number: {squareMemberRevision}"
+        UPDATE_ATTRS = [5]  # SquareMemberAttribute.MEMBERSHIP_STATE
+        KICK_OUT_STATE = 5  # SquareMembershipState.KICK_OUT
+        square_member = self.getSquareMember(pid).square_member
+        if square_member is None or not isinstance(square_member.revision, int):
+            raise ValueError(f"could not resolve a revision for member {pid!r}")
+        return self.updateSquareMember(
+            UPDATE_ATTRS,
+            UPDATE_PREF_ATTRS,
+            pid,
+            sid,
+            square_member.revision,
+            membershipState=KICK_OUT_STATE,
         )
 
     def updateProfileImage(
