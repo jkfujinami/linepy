@@ -136,7 +136,7 @@ class AdminModule(BaseModule):
         for mid in mids[:30]:
             try:
                 m = self.client.square.getSquareMember(squareMemberMid=mid)
-                name = m.squareMember.displayName
+                name = m.square_member.display_name
                 names.append(f"・{name}")
             except Exception:
                 names.append("・???")

@@ -110,13 +110,13 @@ class Bot:
 
         try:
             res = self.client.square.getSquareChat(chat_mid)
-            if res.squareChat and res.squareChat.squareMid:
-                square_mid = res.squareChat.squareMid
+            if res.square_chat and res.square_chat.square_mid:
+                square_mid = res.square_chat.square_mid
                 self._chat_to_square[chat_mid] = square_mid
                 logger.debug("Cached mapping: %s -> %s", chat_mid[:12], square_mid[:12])
                 return square_mid
         except Exception as e:
-            logger.warning("Failed to get SquareMid for %s: %s", e)
+            logger.warning("Failed to get SquareMid for %s: %s", chat_mid, e)
 
         return None
 
@@ -221,19 +221,24 @@ class Bot:
     def _handle_join(self, data: SquareEventData, event: SquareEvent) -> None:
         """入室イベントを処理"""
         # 入室したメンバー情報を取得
+        # SquareEventData はメッセージ/既読イベント専用で、入室イベントの
+        # フィールドは埋めないため、payload から直接読む（フィールド名は
+        # 生成モデルの snake_case: notified_join_square_chat / joined_member 等）。
+        chat_mid = None
         member_mid = None
         member_name = None
 
-        if event.payload and event.payload.notifiedJoinSquareChat:
-            join_data = event.payload.notifiedJoinSquareChat
-            if join_data.joinedMember:
-                member_mid = join_data.joinedMember.squareMemberMid
-                member_name = join_data.joinedMember.displayName
+        if event.payload and event.payload.notified_join_square_chat:
+            join_data = event.payload.notified_join_square_chat
+            chat_mid = join_data.square_chat_mid
+            if join_data.joined_member:
+                member_mid = join_data.joined_member.square_member_mid
+                member_name = join_data.joined_member.display_name
 
-        if not member_mid:
+        if not member_mid or not chat_mid:
             return
 
-        square_mid = self._fetch_square_mid(data.square_chat_mid)
+        square_mid = self._fetch_square_mid(chat_mid)
         if not square_mid:
             return
 
@@ -243,7 +248,7 @@ class Bot:
 
         ctx = JoinContext(
             bot=self,
-            chat_mid=data.square_chat_mid,
+            chat_mid=chat_mid,
             square_mid=square_mid,
             member_mid=member_mid,
             member_name=member_name or "???",
@@ -257,23 +262,25 @@ class Bot:
 
     def _handle_leave(self, data: SquareEventData, event: SquareEvent) -> None:
         """退室イベントを処理"""
+        chat_mid = None
         member_mid = None
         member_name = None
 
-        if event.payload and event.payload.notifiedLeaveSquareChat:
-            leave_data = event.payload.notifiedLeaveSquareChat
-            member_mid = leave_data.squareMemberMid
-            if leave_data.squareMember:
-                member_name = leave_data.squareMember.displayName
+        if event.payload and event.payload.notified_leave_square_chat:
+            leave_data = event.payload.notified_leave_square_chat
+            chat_mid = leave_data.square_chat_mid
+            member_mid = leave_data.square_member_mid
+            if leave_data.square_member:
+                member_name = leave_data.square_member.display_name
 
-        if not member_mid:
+        if not member_mid or not chat_mid:
             return
 
-        square_mid = self.get_square_mid(data.square_chat_mid) or ""
+        square_mid = self.get_square_mid(chat_mid) or ""
 
         ctx = LeaveContext(
             bot=self,
-            chat_mid=data.square_chat_mid,
+            chat_mid=chat_mid,
             square_mid=square_mid,
             member_mid=member_mid,
             member_name=member_name or "???",

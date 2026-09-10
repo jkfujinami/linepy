@@ -79,14 +79,13 @@ class BanHandlerModule(BaseModule):
                 logger.info("[BAN] Deleted message: %s", ctx.message_id)
             except Exception as e:
                 logger.warning("[BAN] Failed to delete message: %s", e)
-        return True  # 後続モジュールはスキップ
+
         # キック
         if self.kick_banned:
             try:
+                # deleteOtherFromSquare(sid=squareMid, pid=squareMemberMid)
                 self.client.square.deleteOtherFromSquare(
-                    squareMid=ctx.square_mid,
-                    squareMemberMid=ctx.sender_mid,
-                    forChannel=True
+                    ctx.square_mid, ctx.sender_mid
                 )
                 logger.info("[BAN] Kicked user: %s", ctx.sender_mid[:12])
             except Exception as e:

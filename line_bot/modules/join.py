@@ -8,9 +8,15 @@ Usage:
     !pending - 参加待機中リストを表示
 """
 
+from pathlib import Path
+
 from core.base import BaseModule
 from core.context import MessageContext
 from core.watch_storage import WatchStorage
+
+# line_bot/assets/IMG_0001.jpg, resolved relative to this file so it works
+# regardless of where the repo is checked out.
+DEFAULT_PROFILE_IMAGE = Path(__file__).resolve().parent.parent / "assets" / "IMG_0001.jpg"
 
 
 class JoinModule(BaseModule):
@@ -53,7 +59,7 @@ class JoinModule(BaseModule):
             result = helper.joinSquareByInvitationTicket(
                 InvitationTicket=ticket,
                 displayName="Mira",
-                profileImagePath="/Users/fujinami/github/linepy/line_bot/assets/IMG_0001.jpg",
+                profileImagePath=str(DEFAULT_PROFILE_IMAGE),
                 defaultApprovalMessage="I'm Mira!よろしくお願いします！",
                 defaultJoinCode=join_code,
             )
@@ -139,8 +145,8 @@ class JoinModule(BaseModule):
             # getSquare で自分のメンバーシップ情報を取得
             res = square.getSquare(square_mid)
 
-            if res and hasattr(res, 'myMembership') and res.myMembership:
-                state = getattr(res.myMembership, 'membershipState', None)
+            if res and res.my_membership:
+                state = res.my_membership.membership_state
                 # state == 2 は JOINED
                 return state == 2
             return False
