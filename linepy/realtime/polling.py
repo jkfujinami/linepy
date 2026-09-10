@@ -11,7 +11,15 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 
+from ..exceptions import LineException
+
 logger = logging.getLogger("linepy.realtime.polling")
+
+# SquareErrorCode.NOT_FOUND -- covers "not a member of this chat" (kicked, or
+# the OC/chat was rebuilt) as well as a genuinely deleted chat. Both cases
+# are handled the same way: try to rejoin once, and if that doesn't fix it,
+# stop watching rather than hammer a dead endpoint forever.
+_SQUARE_NOT_FOUND = 404
 
 
 class ChatWorker(threading.Thread):
@@ -19,6 +27,13 @@ class ChatWorker(threading.Thread):
     Worker thread for a single chat.
     Continuously fetches events via fetchSquareChatEvents.
     """
+
+    # How long to back off after a failed token-init attempt that we're
+    # still going to retry (i.e. we haven't given up on the chat). Without
+    # this, a persistent failure spins the loop as fast as the network
+    # allows -- _init_token swallows its own exceptions, so run()'s own
+    # except-and-sleep never even sees them.
+    RETRY_DELAY_SECONDS = 3
 
     def __init__(
         self,
@@ -36,6 +51,7 @@ class ChatWorker(threading.Thread):
         self.fetch_type = fetch_type
 
         self._running = False
+        self._rejoin_attempted = False
 
         # Load sync token from storage
         self.sync_token: Optional[str] = None
@@ -73,24 +89,75 @@ class ChatWorker(threading.Thread):
     def stop(self):
         self._running = False
 
+    @staticmethod
+    def _is_not_found_error(exc: Exception) -> bool:
+        """SquareErrorCode.NOT_FOUND -- typically "not a member of this
+        chat" after being kicked or the OC being rebuilt, but also a
+        genuinely deleted chat. Both are worth one rejoin attempt."""
+        return isinstance(exc, LineException) and exc.code == _SQUARE_NOT_FOUND
+
+    def _fetch_initial_sync_token(self) -> None:
+        """One attempt at fetching the initial sync token. Raises on failure
+        instead of swallowing it, so callers can tell success from failure."""
+        res = self.client.square.fetchSquareChatEvents(
+            self.chat_mid, limit=1, fetchType=self.fetch_type
+        )
+        if hasattr(res, 'sync_token') and res.sync_token:
+            self.sync_token = res.sync_token
+            if self.token_manager:
+                self.token_manager.set_square_sync_token(self.chat_mid, self.sync_token)
+            logger.debug("[%s] Initialized token", self.chat_mid[:8])
+
     def _init_token(self):
-        """Fetch initial sync token (limit=1 to get latest position)."""
+        """Fetch initial sync token (limit=1 to get latest position).
+
+        On a "not a member" failure, try rejoining the chat once and retry;
+        we may still be a member of the Square itself even though we fell
+        out of this particular sub-chat (kicked, or the OC got rebuilt), and
+        joinSquareChat only needs the chat_mid we already have. If the retry
+        also fails -- or we already tried rejoining once before -- give up
+        on this chat rather than retrying forever: stop() the worker.
+        """
         try:
-            res = self.client.square.fetchSquareChatEvents(
-                self.chat_mid, limit=1, fetchType=self.fetch_type
-            )
-            if hasattr(res, 'sync_token') and res.sync_token:
-                self.sync_token = res.sync_token
-                if self.token_manager:
-                    self.token_manager.set_square_sync_token(self.chat_mid, self.sync_token)
-                logger.debug("[%s] Initialized token", self.chat_mid[:8])
+            self._fetch_initial_sync_token()
+            return
         except Exception as e:
-            logger.warning("[%s] Failed to init token: %s", self.chat_mid[:8], e)
+            if not (self._is_not_found_error(e) and not self._rejoin_attempted):
+                logger.warning("[%s] Failed to init token: %s", self.chat_mid[:8], e)
+                return
+            logger.info(
+                "[%s] Not a chat member -- attempting to rejoin", self.chat_mid[:8]
+            )
+
+        self._rejoin_attempted = True
+        try:
+            self.client.square.joinSquareChat(self.chat_mid)
+        except Exception as join_exc:
+            logger.warning(
+                "[%s] Rejoin failed (%s) -- giving up on this chat",
+                self.chat_mid[:8], join_exc,
+            )
+            self.stop()
+            return
+
+        try:
+            self._fetch_initial_sync_token()
+            logger.info("[%s] Rejoined and recovered", self.chat_mid[:8])
+        except Exception as e:
+            logger.warning(
+                "[%s] Still failing after rejoin (%s) -- giving up on this chat",
+                self.chat_mid[:8], e,
+            )
+            self.stop()
 
     def _fetch_once(self):
         """Fetch events once and push to queue."""
         if not self.sync_token:
             self._init_token()
+            if not self.sync_token and self._running:
+                # Failed but not giving up -- back off instead of hammering
+                # the endpoint on every loop iteration.
+                time.sleep(self.RETRY_DELAY_SECONDS)
             return
 
         res = self.client.square.fetchSquareChatEvents(
