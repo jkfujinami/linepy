@@ -431,7 +431,10 @@ class Login:
         # 本家 unconditionally persists refreshToken/expire here.
         if refresh_token:
             self.client.token_manager.refresh_token = refresh_token
-        if expires_in is not None and iat is not None:
+        if expires_in:
+            if iat is None:
+                import time as _time
+                iat = int(_time.time())
             self.client.token_manager.expire = iat + expires_in
 
         self._last_sqr_secret = secret

@@ -939,3 +939,100 @@ def test_legy_auto_falls_back_to_direct_https_on_404(client):
 
     assert urls == ["https://gf.line.naver.jp/enc", "https://legy.line-apps.com/S4"]
     assert client.request.legy_encrypted is False
+
+
+def test_save_login_result_handles_email_login_result_without_clobbering():
+    """Email LoginResult puts verifier at field 3, pinCode at field 4, and
+    tokenV3IssueResult at field 9 -- must not overwrite mid/qr_cert."""
+    storage_path = os.path.join(tempfile.mkdtemp(), "email_save.json")
+    c = BaseClient(device="DESKTOPWIN", storage=storage_path)
+    c.token_manager.qr_cert = "KEEP_QR_CERT"
+    c.token_manager.mid = "uKEEP"
+
+    email_v2_response = {
+        2: "EMAIL_CERT",
+        3: "VERIFIER_STR",
+        4: "114514",
+        5: 1,
+        9: {1: "EMAIL_AT", 2: "EMAIL_RT", 3: 86400, 6: 2000000000},
+    }
+    c.token_manager.save_login_result(email_v2_response)
+
+    assert c.token_manager.auth_token == "EMAIL_AT"
+    assert c.token_manager.refresh_token == "EMAIL_RT"
+    assert c.token_manager.expire == 2000086400
+    assert c.token_manager.mid == "uKEEP"
+    assert c.token_manager.qr_cert == "KEEP_QR_CERT"
+
+
+def test_login_with_email_persists_token_and_mid_for_auto_login():
+    storage_path = os.path.join(tempfile.mkdtemp(), "email_reuse.json")
+    c1 = BaseClient(device="DESKTOPWIN", storage=storage_path)
+    c1.login_handler.login_with_email = lambda **kw: (
+        setattr(
+            c1.login_handler,
+            "_last_login_response",
+            {2: "CERT", 5: 1, 9: {1: "AT_1", 2: "RT_1", 3: 86400, 6: 9999999999}},
+        )
+        or "AT_1"
+    )
+    c1.e2ee.verify_login_key = lambda: None
+    c1.get_profile = lambda: type("P", (), {"mid": "uEmail1", "display_name": "E"})()
+
+    c1.login_with_email("a@b.com", "password1")
+
+    c2 = BaseClient(device="DESKTOPWIN", storage=storage_path)
+    c2.get_profile = lambda: type("P", (), {"mid": "uEmail1", "display_name": "E"})()
+    assert c2.token_manager.auth_token == "AT_1"
+    assert c2.token_manager.refresh_token == "RT_1"
+    assert c2.token_manager.mid == "uEmail1"
+    assert c2.auto_login() is True
+    assert c2.auth_token == "AT_1"
+
+
+def test_request_auto_refreshes_on_numeric_code_119(client):
+    """LINE /S4 returns Thrift TalkException(code=119, reason='Access token refresh required')
+    without the ASCII string 'MUST_REFRESH_V3_TOKEN' -- refresh_hook must still trigger."""
+    import httpx
+    from linepy.protocol.thrift import CompactWriter, write_thrift
+
+    # Build a Compact REPLY containing field 1 (TalkException) with code=119
+    w = CompactWriter()
+    w.write_field_begin(12, 1)  # struct field 1 (error)
+    w.write_struct_begin()
+    w.write_field_begin(8, 1)  # i32 field 1 (code = 119)
+    w.write_i32(119)
+    w.write_field_begin(11, 2)  # string field 2 (reason)
+    w.write_binary("Access token refresh required")
+    w.write_field_stop()
+    w.write_struct_end()
+    w.write_field_stop()
+    err_119_thrift = bytes([0x82, 0x41, 0x00, 0x0A]) + b"getProfile" + w.get_bytes()
+    ok_thrift = bytes([0x82, 0x41, 0x00, 0x0A]) + b"getProfile\x00"
+
+    client.request.legy_encrypted = False
+    client.set_auth_token("EXPIRED_AT", save=False)
+
+    refreshed = []
+
+    def fake_refresh():
+        refreshed.append(1)
+        client.set_auth_token("FRESH_AT", save=False)
+        return True
+
+    client.request.refresh_hook = fake_refresh
+
+    seen_tokens = []
+
+    def fake_post(url, content=None, headers=None, timeout=None):
+        seen_tokens.append(headers.get("x-line-access"))
+        req = httpx.Request("POST", url)
+        body = err_119_thrift if len(seen_tokens) == 1 else ok_thrift
+        return httpx.Response(200, content=body, request=req)
+
+    client.request._http.post = fake_post
+    res = client.request.request(path="/S4", data=b"\x00", protocol=4)
+
+    assert refreshed == [1]
+    assert seen_tokens == ["EXPIRED_AT", "FRESH_AT"]
+    assert res is None

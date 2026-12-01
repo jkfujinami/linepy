@@ -241,14 +241,30 @@ class RequestClient:
                     f"Request internal failed: status={status_code} bodyLength={len(raw)}"
                 ) from exc
 
-            if (
-                self.on_unauthorized is not None
-                and isinstance(parsed, dict)
-                and "error" in parsed
-            ):
+            if isinstance(parsed, dict) and "error" in parsed:
                 err = parsed["error"]
                 err_code = err.get("code") if isinstance(err, dict) else None
-                if err_code in ("NOT_AUTHORIZED_DEVICE", 8):
+                # Also detect Thrift-decoded MUST_REFRESH_V3_TOKEN (TalkErrorCode 119),
+                # since LINE's wire response carries integer 119 + "Access token refresh required"
+                # rather than the ASCII enum name string.
+                if (
+                    not did_refresh
+                    and self.refresh_hook is not None
+                    and err_code in ("MUST_REFRESH_V3_TOKEN", 119)
+                ):
+                    did_refresh = True
+                    try:
+                        if self.refresh_hook():
+                            token = self.auth_token
+                            self._legy_transport = None
+                            continue
+                    except Exception:
+                        pass
+
+                if (
+                    self.on_unauthorized is not None
+                    and err_code in ("NOT_AUTHORIZED_DEVICE", 8)
+                ):
                     try:
                         self.on_unauthorized()
                     except Exception:

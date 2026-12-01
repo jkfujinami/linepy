@@ -3,9 +3,9 @@
 LINEPY Example - Email Login -> Joined Square Chats -> Send "bot_test"
 
 Usage:
-    python examples/email_square_test.py
+    python examples/email_square_test.py               # 保存済みトークンを優先再利用 (なければ Email ログイン)
+    python examples/email_square_test.py --force-login # 保存済みトークンを無視して Email ログイン
     LINE_EMAIL=... LINE_PASSWORD=... python examples/email_square_test.py
-    python examples/email_square_test.py --auto  # 保存済みトークンを優先使用
 """
 
 import getpass
@@ -55,13 +55,13 @@ def fetch_square_names(client: BaseClient, page_limit: int = 50) -> dict[str, st
 def main() -> None:
     device = os.environ.get("LINE_DEVICE", "DESKTOPWIN")
     storage_path = str(Path(__file__).resolve().parent.parent / ".linepy_storage.json")
-    use_auto = "--auto" in sys.argv[1:]
+    force_login = "--force-login" in sys.argv[1:]
 
     client = BaseClient(device=device, storage=storage_path)
 
     try:
         logged_in = False
-        if use_auto and client.auto_login():
+        if not force_login and client.auto_login():
             logged_in = True
 
         if not logged_in:

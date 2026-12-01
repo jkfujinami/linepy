@@ -147,6 +147,7 @@ class BaseClient:
         pincode: str = "114514",
         e2ee: bool = True,
         v3: Optional[bool] = None,
+        save: bool = True,
         skip_check: bool = False,
     ) -> str:
         """
@@ -158,6 +159,7 @@ class BaseClient:
             pincode: 6-digit PIN code for verification
             e2ee: Enable E2EE login (v1 flow only; v2 is always E2EE)
             v3: Use v3/loginV2 flow (auto-detected from device if None)
+            save: Save auth token, refresh token, expire, and MID to storage
             skip_check: Skip ``get_profile()`` check in ``ready()``
 
         Returns:
@@ -170,12 +172,12 @@ class BaseClient:
             e2ee=e2ee,
             v3=v3,
         )
-        self.set_auth_token(auth_token)
+        self.set_auth_token(auth_token, save=save)
 
         # Persist refresh_token/expire captured during the E2EE handshake
         # (loginV2 path) or via the outer login_result plumbing.
         last_response = getattr(self.login_handler, "_last_login_response", None)
-        if last_response:
+        if save and last_response:
             self.token_manager.save_login_result(last_response)
 
         # 本家's withPassword() unconditionally verifies the just-installed
@@ -187,6 +189,10 @@ class BaseClient:
 
         # Validate & emit "ready" (synced with linejs Login.ready)
         self.login_handler.ready(skip_check=skip_check)
+
+        # Save MID
+        if save and self.mid:
+            self.token_manager.mid = self.mid
 
         if self.profile is not None:
             logger.info("Logged in as: %s", getattr(self.profile, "display_name", self.mid))

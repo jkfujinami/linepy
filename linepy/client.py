@@ -173,7 +173,7 @@ class Client:
             )
         elif email and password:
             return self.base.login_with_email(
-                email, password, v3=v3, skip_check=skip_check
+                email, password, v3=v3, save=keep_logged_in, skip_check=skip_check
             )
         elif qr:
             return self.base.login_with_qr(

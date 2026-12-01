@@ -232,12 +232,12 @@ class TokenManager:
         """
         Save login result to storage.
 
-        Args:
-            response: A qrCodeLoginV2/qrCodeLoginV2ForSecure response, as
-                either a raw Thrift field-id dict (int keys, e.g. from a
-                `parse=false` RPC) or a ModelBase dataclass's
-                ``model_dump(by_alias=True)`` (string keys, e.g. "3"). Both
-                are accepted since both shapes occur across the login flows.
+        Supports both QR responses (``qrCodeLoginV2`` / ``qrCodeLoginV2ForSecure``:
+        field 1 = qr_cert, field 3 = tokenV3IssueResult, field 4 = mid) and
+        email ``LoginResult`` responses (``loginZ`` / ``loginV2``: field 1 =
+        authToken, field 2 = certificate, field 3 = verifier, field 4 = pinCode,
+        field 5 = type, field 9 = tokenV3IssueResult). Both int-keyed and
+        str-keyed dicts are accepted.
         """
         import time
 
@@ -247,8 +247,20 @@ class TokenManager:
                 return None
             return d.get(fid) if fid in d else d.get(str(fid))
 
-        # Extract token info (field 3: tokenV3IssueResult / TokenInfo)
-        token_info = field(response, 3) or {}
+        # Distinguish email LoginResult from QR login response:
+        #   - LoginResult carries tokenV3IssueResult at field 9 (dict),
+        #     verifier (str) at field 3, or LoginResultType at field 5.
+        #   - QR login response carries tokenV3IssueResult (dict) at field 3,
+        #     mid at field 4, and qr_cert at field 1.
+        raw_f3 = field(response, 3)
+        raw_f9 = field(response, 9)
+        is_email_login_result = (
+            isinstance(raw_f9, dict)
+            or isinstance(raw_f3, str)
+            or field(response, 5) is not None
+        )
+
+        token_info = raw_f9 if isinstance(raw_f9, dict) else (raw_f3 if isinstance(raw_f3, dict) else {})
 
         if token_info:
             # Access token (field 1)
@@ -269,15 +281,16 @@ class TokenManager:
             if expires_in:
                 self.expire = iat + expires_in
 
-        # Extract MID (field 4)
-        mid = field(response, 4)
-        if mid:
-            self.mid = mid
+        if not is_email_login_result:
+            # Extract MID (field 4 on QR responses; field 4 is pinCode on LoginResult)
+            mid = field(response, 4)
+            if mid:
+                self.mid = mid
 
-        # Extract QR certificate (field 1 -- supports both int and str keys)
-        qr_cert = field(response, 1)
-        if qr_cert:
-            self.qr_cert = qr_cert
+            # Extract QR certificate (field 1 on QR responses; field 1 is authToken on LoginResult)
+            qr_cert = field(response, 1)
+            if qr_cert:
+                self.qr_cert = qr_cert
 
     def clear(self) -> None:
         """Clear all stored tokens"""
