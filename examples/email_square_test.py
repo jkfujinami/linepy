@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-LINEPY Example - Email Login -> Joined Square Chats -> Send "bot_test"
+LINEPY Example - Email Login -> Search Joined Square Chats -> Send "bot_test"
 
 Usage:
     python examples/email_square_test.py               # 保存済みトークンを優先再利用 (なければ Email ログイン)
@@ -89,34 +89,64 @@ def main() -> None:
         if any(not c.name for c in chats):
             square_names = fetch_square_names(client)
 
-        # 連番：トーク名で一覧表示
-        for idx, chat in enumerate(chats, start=1):
-            talk_name = chat.name or square_names.get(chat.square_mid or "", "(名称なし)")
-            print(f"{idx}：{talk_name}")
+        entries = [
+            (chat, chat.name or square_names.get(chat.square_mid or "", "(名称なし)"))
+            for chat in chats
+        ]
+        print(f"参加中の Square チャット: {len(entries)} 件 (一覧は表示せず検索します)")
 
-        # 連番入力
-        while True:
-            raw = input("\n送信先の連番を入力してください (qで終了): ").strip()
-            if raw.lower() == "q":
+        # 検索 -> 連番表示 -> 選択
+        target = None
+        target_name = ""
+        selected_num = 0
+
+        while target is None:
+            query = input("\n検索するトーク名を入力してください (部分一致 / qで終了): ").strip()
+            if query.lower() == "q":
                 print("キャンセルしました。")
                 return
-            if not raw.isdigit():
-                print("数字で入力してください。")
+            if not query:
+                print("検索ワードを入力してください。")
                 continue
-            num = int(raw)
-            if 1 <= num <= len(chats):
-                break
-            print(f"1〜{len(chats)} の範囲で入力してください。")
 
-        target = chats[num - 1]
-        target_name = target.name or square_names.get(target.square_mid or "", "(名称なし)")
+            needle = query.casefold()
+            matches = [
+                (chat, talk_name)
+                for chat, talk_name in entries
+                if needle in talk_name.casefold()
+                or needle in square_names.get(chat.square_mid or "", "").casefold()
+            ]
+            if not matches:
+                print(f"「{query}」に一致するトークが見つかりませんでした。")
+                continue
+
+            print(f"\n検索結果: {len(matches)} 件")
+            for idx, (_, talk_name) in enumerate(matches, start=1):
+                print(f"{idx}：{talk_name}")
+
+            while True:
+                raw = input("\n送信先の連番を入力してください (rで再検索 / qで終了): ").strip()
+                if raw.lower() == "q":
+                    print("キャンセルしました。")
+                    return
+                if raw.lower() == "r":
+                    break
+                if not raw.isdigit():
+                    print("数字で入力してください。")
+                    continue
+                num = int(raw)
+                if 1 <= num <= len(matches):
+                    selected_num = num
+                    target, target_name = matches[num - 1]
+                    break
+                print(f"1〜{len(matches)} の範囲で入力してください。")
 
         client.square_helper.sendMessage(
             squareChatMid=target.square_chat_mid,
             text="bot_test",
             appendRandomId=False,
         )
-        print(f"送信完了 -> {num}：{target_name} ({target.square_chat_mid})")
+        print(f"送信完了 -> {selected_num}：{target_name} ({target.square_chat_mid})")
 
     finally:
         client.close()
