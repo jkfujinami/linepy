@@ -1035,8 +1035,8 @@ class TalkService(ServiceBase):
     def get_profile(self, sync_reason: Optional["Pb1_V7"] = None) -> Profile:
         params = []
         if sync_reason is not None:
-            params.append([10, 1, sync_reason])
-        return self._call("getProfile", [[12, 1, params]], response_model=Profile)
+            params.append([8, 1, int(sync_reason)])
+        return self._call("getProfile", params, response_model=Profile)
 
     def get_proximity_match_candidate_list(self, session_id: Optional[str] = None) -> ProximityMatchCandidateResult:
         params = []

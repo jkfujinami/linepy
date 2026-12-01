@@ -58,10 +58,11 @@ class RequestClient:
         self._reqseq: Dict[str, int] = {}
 
         # LEGY encrypted transport (Phase 1 Step 2)
-        #   None  -> auto (path + token based)
-        #   True  -> always encrypt
-        #   False -> never encrypt
-        self.legy_encrypted: Optional[bool] = None
+        #   False -> direct HTTPS to legy.line-apps.com (default: LINE's /enc
+        #            endpoint currently returns HTTP 404 x-lcr=386)
+        #   None  -> auto (try /enc on eligible paths, fall back to direct on 404)
+        #   True  -> always encrypt via /enc
+        self.legy_encrypted: Optional[bool] = False
         self._legy_transport: Optional[LegyEncryptedTransport] = None
         self.legy_endpoint: str = "https://gf.line.naver.jp/enc"
 
@@ -183,14 +184,25 @@ class RequestClient:
             )
 
             if self._should_use_legy(path, token):
-                raw = self._legy_request(
-                    path=path,
-                    data=data,
-                    token=token,
-                    base_headers=headers,
-                    timeout=timeout or self.timeout,
-                )
-                status_code = 200
+                try:
+                    raw = self._legy_request(
+                        path=path,
+                        data=data,
+                        token=token,
+                        base_headers=headers,
+                        timeout=timeout or self.timeout,
+                    )
+                    status_code = 200
+                except httpx.HTTPStatusError as exc:
+                    if (
+                        self.legy_encrypted is None
+                        and exc.response.status_code == 404
+                    ):
+                        # /enc is unavailable on server -> downgrade auto mode to direct HTTPS
+                        self.legy_encrypted = False
+                        self._legy_transport = None
+                        continue
+                    raise
             else:
                 response = self._http.post(
                     url,

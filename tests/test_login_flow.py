@@ -892,3 +892,50 @@ def test_request_parse_error_omits_headers_and_body(client):
     assert "bodyLength=16" in msg
     assert "SECRET_NEXT_TOKEN_SHOULD_NOT_LEAK" not in msg
     assert "corrupt_body" not in msg
+
+
+def test_talk_get_profile_wire_params_match_linejs(client):
+    """getProfile_args has field 1 = syncReason (i32) directly, NOT nested in a struct."""
+    captured = []
+    client.talk._call = lambda method, params=None, response_model=None, **kw: (
+        captured.append((method, params))
+    )
+    client.talk.get_profile()
+    client.talk.get_profile(sync_reason=3)
+    assert captured == [
+        ("getProfile", []),
+        ("getProfile", [[8, 1, 3]]),
+    ]
+
+
+def test_legy_auto_falls_back_to_direct_https_on_404(client):
+    """When legy_encrypted=None (auto) hits HTTP 404 on /enc, it downgrades
+    to direct HTTPS and succeeds on retry."""
+    import json as _json
+    import httpx
+    from linepy.protocol.thrift import CompactWriter
+
+    h = base64.urlsafe_b64encode(_json.dumps({"alg": "none"}).encode()).decode().rstrip("=")
+    p = base64.urlsafe_b64encode(_json.dumps({"ver": "3.1"}).encode()).decode().rstrip("=")
+    jwt_tok = f"{h}.{p}.sig"
+
+    client.request.legy_encrypted = None
+    client.set_auth_token(jwt_tok, save=False)
+
+    # Compact REPLY frame for getProfile with empty struct (0x00 stop)
+    ok_thrift = bytes([0x82, 0x41, 0x00, 0x0A]) + b"getProfile\x00"
+
+    urls = []
+
+    def fake_post(url, content=None, headers=None, timeout=None):
+        urls.append(url)
+        req = httpx.Request("POST", url)
+        if url.endswith("/enc"):
+            return httpx.Response(404, content=b"", request=req)
+        return httpx.Response(200, content=ok_thrift, request=req)
+
+    client.request._http.post = fake_post
+    client.request.request(path="/S4", data=b"\x00", protocol=4)
+
+    assert urls == ["https://gf.line.naver.jp/enc", "https://legy.line-apps.com/S4"]
+    assert client.request.legy_encrypted is False
