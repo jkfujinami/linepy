@@ -21,23 +21,14 @@ from linepy import BaseClient
 from linepy.models.generated import SquareChat
 
 
-def fetch_joined_square_chats(client: BaseClient, page_limit: int = 50) -> List[SquareChat]:
-    """参加中の全 SquareChat (メイントーク・サブトーク含む) をページング取得する"""
-    chats: List[SquareChat] = []
-    continuation_token = None
+def fetch_joined_square_chats(client: BaseClient, page_limit: int = 200) -> List[SquareChat]:
+    """参加中の全 SquareChat (メイントーク・サブトーク含む) を取得する.
 
-    while True:
-        resp = client.square.getJoinedSquareChats(
-            continuationToken=continuation_token,
-            limit=page_limit,
-        )
-        batch = getattr(resp, "chats", None) or []
-        chats.extend(batch)
-        continuation_token = getattr(resp, "continuation_token", None)
-        if not continuation_token or not batch:
-            break
-
-    return chats
+    Note:
+        LINE サーバは getJoinedSquareChats に対して 501 (NO XLT:Not yet implemented) を
+        返すため、linejs と同様に fetchMyEvents の初回同期から取得する。
+    """
+    return client.square_helper.get_joined_square_chats(limit=page_limit)
 
 
 def fetch_square_names(client: BaseClient, page_limit: int = 50) -> dict[str, str]:

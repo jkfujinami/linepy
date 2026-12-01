@@ -310,6 +310,60 @@ class SquareHelper:
         """
         return self.square.getJoinedSquares(limit=limit)
 
+    def get_joined_square_chats(self, limit: int = 200) -> List[Any]:
+        """
+        Get list of square chats the user has joined.
+
+        LINE's Square server returns 501 (``NO XLT:Not yet implemented``) for
+        ``getJoinedSquareChats``. Following ``evex-dev/linejs``
+        (``Client.fetchJoinedSquareChats``), this performs an initial
+        ``fetchMyEvents`` sync and extracts ``SquareChat`` entries from
+        ``notified_create_square_chat_member`` events.
+
+        Args:
+            limit: Maximum number of events per page
+
+        Returns:
+            List of SquareChat objects
+        """
+        chats: List[Any] = []
+        seen_mids: set[str] = set()
+        sync_token: Optional[str] = None
+        continuation_token: Optional[str] = None
+
+        while True:
+            resp = self.square.fetchMyEvents(
+                subscriptionId=None,
+                syncToken=sync_token,
+                continuationToken=continuation_token,
+                limit=limit,
+            )
+            events = getattr(resp, "events", None) or []
+            for event in events:
+                payload = getattr(event, "payload", None)
+                if payload is None:
+                    continue
+                created = getattr(payload, "notified_create_square_chat_member", None)
+                if created is None:
+                    continue
+                chat = getattr(created, "chat", None)
+                if chat is None:
+                    continue
+                chat_mid = getattr(chat, "square_chat_mid", None)
+                if chat_mid and chat_mid in seen_mids:
+                    continue
+                if chat_mid:
+                    seen_mids.add(chat_mid)
+                chats.append(chat)
+
+            next_continuation = getattr(resp, "continuation_token", None)
+            if not next_continuation or next_continuation == continuation_token:
+                break
+            sync_token = getattr(resp, "sync_token", None) or sync_token
+            continuation_token = next_continuation
+
+        return chats
+
     def get_member_info(self, member_mid: str) -> Any:
         """
         Get information about a square member.

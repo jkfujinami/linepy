@@ -94,7 +94,7 @@ from .base import ServiceBase
 
 
 class SquareService(ServiceBase):
-    ENDPOINT = "/SQS1"
+    ENDPOINT = "/SQ1"
 
     def inviteIntoSquareChat(
         self, inviteeMids: list, squareChatMid: str
@@ -1380,9 +1380,16 @@ class SquareService(ServiceBase):
         )
 
     def getJoinedSquareChats(
-        self, continuationToken: str, limit: int
+        self, continuationToken: Optional[str] = None, limit: int = 100
     ) -> "GetJoinedSquareChatsResponse":
-        """Get joined square chats."""
+        """Get joined square chats.
+
+        Note:
+            LINE's Square server currently rejects this RPC with
+            ``501 NOT_IMPLEMENTED`` (``NO XLT:Not yet implemented``).
+            Use ``fetchMyEvents()`` or ``SquareHelper.get_joined_square_chats()``
+            to enumerate joined Square chats instead.
+        """
         METHOD_NAME = "getJoinedSquareChats"
         params = [[11, 2, continuationToken], [8, 3, limit]]
         return self._call(
