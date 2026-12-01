@@ -10,7 +10,7 @@ A pure-Python LINE SelfBot library. It communicates directly with LINE's interna
 ## Installation
 
 ```bash
-git clone https://github.com/your_repo/linepy.git
+git clone https://github.com/jkfujinami/linepy.git
 cd linepy
 pip install .
 ```
