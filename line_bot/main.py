@@ -14,15 +14,22 @@ from pathlib import Path
 # linepy をインポートできるようにパスを追加
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from core import Bot
-from core.watch_storage import WatchStorage
-from modules import (
+from line_bot.core import Bot
+from line_bot.core.watch_storage import WatchStorage
+from line_bot.modules import (
     AdminModule,
     BanHandlerModule,
+    CommonModule,
+    HelpModule,
     JoinModule,
+    LukaModule,
+    OCControlModule,
     RateLimiterModule,
     ReadCheckerModule,
+    RoleSyncModule,
     TestModule,
+    JoinReplayModule,
+    ProtectionModule
 )
 
 from linepy import BaseClient
@@ -44,20 +51,25 @@ logger = logging.getLogger("line_bot")
 
 # 監視するチャットのチケット
 CHAT_TICKETS = [
-    "UR6dTLsc8irzY8NrGGAD9YxnojotqNt_3EgHsQ",  # ここを変更
+    "zQ-Nyjb00GBp2JYDcnkbCBxhpj6_gS22UhgwKw",  # ここを変更
+    "k4lVsdpv0sITMg0Ws15AoAsCTM65FKJJKGwgnw?"
 ]
 
 # グローバル管理者（MID）
 GLOBAL_ADMINS = [
+    "p6df434ef8f1468d99f48731dc7ff3af3"
     # "p1234...",  # 管理者のMIDを追加
 ]
 
 
 def main():
     # クライアント初期化
+    # tools/device/extract_primary_token.py が書き出す実機トークン
+    # (repo ルート直下の .linepy_storage.json)。CWDに依存しないよう
+    # main.py 自身の場所から解決する。
     client = BaseClient(
         device="ANDROID",
-        storage=".linepy_bot.json",
+        storage=str(Path(__file__).resolve().parent.parent / ".linepy_storage.json"),
     )
 
     # ログイン
@@ -77,10 +89,17 @@ def main():
     # モジュール登録
     bot.register(BanHandlerModule)
     bot.register(RateLimiterModule)
+    bot.register(ProtectionModule)
+    bot.register(OCControlModule)
     bot.register(AdminModule)
+    bot.register(CommonModule)
+    bot.register(HelpModule)
+    bot.register(LukaModule)
     bot.register(TestModule)
     bot.register(ReadCheckerModule)
     bot.register(JoinModule)
+    bot.register(RoleSyncModule)
+    bot.register(JoinReplayModule)
 
     # チャットMIDを取得
     chat_mids = []
@@ -105,13 +124,12 @@ def main():
     if not chat_mids:
         print("❌ No chats to watch. Exiting.")
         return
-
     # 開始
     print(f"\n🚀 Starting bot with {len(chat_mids)} chat(s)...")
     print("Commands: !test, !myid, !stats")
     print("Press Ctrl+C to stop.\n")
 
-    bot.start(chat_mids, fetch_type=2)
+    bot.start(chat_mids, fetch_type=2, receive_all_events=True)
 
     try:
         while True:

@@ -68,8 +68,10 @@ class RequestClient:
         # Hooks wired by BaseClient for token lifecycle (Phase 1 Step 2.3)
         #   on_next_access(token): called when server returns x-line-next-access
         #   refresh_hook() -> bool: refresh access token, return True on success
+        #   on_unauthorized(): called on NOT_AUTHORIZED_DEVICE
         self.on_next_access: Optional[Callable[[str], None]] = None
         self.refresh_hook: Optional[Callable[[], bool]] = None
+        self.on_unauthorized: Optional[Callable[[], None]] = None
 
     def close(self):
         """Close HTTP client"""
@@ -188,6 +190,7 @@ class RequestClient:
                     base_headers=headers,
                     timeout=timeout or self.timeout,
                 )
+                status_code = 200
             else:
                 response = self._http.post(
                     url,
@@ -197,6 +200,7 @@ class RequestClient:
                 )
                 self._handle_next_access(response.headers)
                 response.raise_for_status()
+                status_code = response.status_code
                 raw = response.content
 
             # Auto token refresh + single retry (Phase 1 Step 2.3)
@@ -215,8 +219,30 @@ class RequestClient:
                 except Exception:
                     pass
 
-            reader = CompactReader(raw) if protocol == 4 else ThriftReader(raw)
-            return reader.parse_response()
+            try:
+                reader = CompactReader(raw) if protocol == 4 else ThriftReader(raw)
+                parsed = reader.parse_response()
+            except Exception as exc:
+                # Synced with linejs PR #261: never leak response headers
+                # (which may carry x-line-next-access) or raw body bytes.
+                raise RuntimeError(
+                    f"Request internal failed: status={status_code} bodyLength={len(raw)}"
+                ) from exc
+
+            if (
+                self.on_unauthorized is not None
+                and isinstance(parsed, dict)
+                and "error" in parsed
+            ):
+                err = parsed["error"]
+                err_code = err.get("code") if isinstance(err, dict) else None
+                if err_code in ("NOT_AUTHORIZED_DEVICE", 8):
+                    try:
+                        self.on_unauthorized()
+                    except Exception:
+                        pass
+
+            return parsed
 
     # ---- LEGY helpers -----------------------------------------------------
 

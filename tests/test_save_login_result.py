@@ -29,6 +29,7 @@ def test_save_login_result_str_keyed_from_model_dump():
     assert tm.refresh_token == "REF2"
     assert tm.expire == 6200
     assert tm.mid == "uMidStr"
+    assert tm.qr_cert == "PEM"
 
 
 def test_save_login_result_missing_token_info_is_noop():

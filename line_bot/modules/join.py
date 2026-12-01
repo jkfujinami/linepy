@@ -10,9 +10,9 @@ Usage:
 
 from pathlib import Path
 
-from core.base import BaseModule
-from core.context import MessageContext
-from core.watch_storage import WatchStorage
+from line_bot.core.base import BaseModule
+from line_bot.core.context import MessageContext
+from line_bot.core.watch_storage import WatchStorage
 
 # line_bot/assets/IMG_0001.jpg, resolved relative to this file so it works
 # regardless of where the repo is checked out.
@@ -27,14 +27,20 @@ class JoinModule(BaseModule):
 
     def __init__(self, bot):
         super().__init__(bot)
-        self.watch_storage = WatchStorage()
+        self.watch_storage = getattr(bot, "watch_storage", None) or WatchStorage()
 
     def on_message(self, ctx: MessageContext) -> bool:
         if ctx.command == "join":
+            if not ctx.require_permission("join.manage"):
+                return True
             return self._handle_join_command(ctx)
         elif ctx.command == "update":
+            if not ctx.require_permission("join.manage"):
+                return True
             return self._handle_update_command(ctx)
         elif ctx.command == "pending":
+            if not ctx.require_permission("join.manage"):
+                return True
             return self._handle_pending_command(ctx)
         return False
 
@@ -71,27 +77,26 @@ class JoinModule(BaseModule):
             square_name = result["square_name"]
             chat_name = result["chat_name"]
 
-            # 結果を通知
+            # 結果を通知(1ブロック1メッセージに集約する)
             if status == "JOINED":
-                ctx.reply(f"✅ {message}")
-                # 監視リストに追加 & Pollingに追加
-                self._add_to_watch(ctx, chat_mid)
+                newly_watched = self._add_to_watch(ctx, chat_mid)
+                suffix = "\n👁️ 監視を開始しました" if newly_watched else ""
+                ctx.reply(f"✅ {message}{suffix}")
 
             elif status == "ALREADY_MEMBER":
-                ctx.reply(f"ℹ️ {message}")
                 # 既に参加済みでも監視に追加
-                self._add_to_watch(ctx, chat_mid)
+                newly_watched = self._add_to_watch(ctx, chat_mid)
+                suffix = "\n👁️ 監視を開始しました" if newly_watched else ""
+                ctx.reply(f"ℹ️ {message}{suffix}")
 
             elif status == "PENDING":
-                ctx.reply(f"📨 {message}")
-                # 待機リストに追加
                 self.watch_storage.add_pending(
                     square_mid=square_mid,
                     chat_mid=chat_mid,
                     square_name=square_name,
                     chat_name=chat_name,
                 )
-                ctx.reply("⏳ 待機リストに追加しました。!update で入室チェックできます。")
+                ctx.reply(f"📨 {message}\n⏳ 待機リストに追加しました。!update で入室チェックできます。")
 
             elif status == "CODE_REQUIRED":
                 ctx.reply(f"🔐 {message}\n使い方: !join <ticket> <displayName> <code>")
@@ -112,7 +117,10 @@ class JoinModule(BaseModule):
 
         ctx.reply(f"🔄 {len(pending_list)}件の待機中OCをチェック中...")
 
-        joined_count = 0
+        # 件数分の個別メッセージを送るとログが大量に流れてしまうため、
+        # ループ中はメッセージを送らずに結果を集約し、最後に1通でまとめる。
+        joined_names = []
+        error_lines = []
         still_pending = 0
 
         for item in pending_list:
@@ -126,15 +134,22 @@ class JoinModule(BaseModule):
                     # 入室済み → 監視に追加
                     self.watch_storage.move_pending_to_watched(chat_mid)
                     self._add_to_polling(ctx, chat_mid)
-                    ctx.reply(f"✅ 入室確認: {chat_name}")
-                    joined_count += 1
+                    joined_names.append(chat_name)
                 else:
                     still_pending += 1
             except Exception as e:
-                ctx.reply(f"⚠️ チェック失敗 ({chat_name}): {e}")
+                error_lines.append(f"{chat_name}: {e}")
                 still_pending += 1
 
-        ctx.reply(f"📊 結果: 入室={joined_count}, 待機中={still_pending}")
+        lines = [f"📊 結果: 入室={len(joined_names)}, 待機中={still_pending}"]
+        if joined_names:
+            lines.append("✅ 入室確認:")
+            lines.extend(f"  • {name}" for name in joined_names)
+        if error_lines:
+            lines.append("⚠️ チェック失敗:")
+            lines.extend(f"  • {line}" for line in error_lines)
+
+        ctx.reply("\n".join(lines))
         return True
 
     def _check_membership(self, ctx: MessageContext, square_mid: str) -> bool:
@@ -172,24 +187,25 @@ class JoinModule(BaseModule):
         ctx.reply("\n".join(lines))
         return True
 
-    def _add_to_watch(self, ctx: MessageContext, chat_mid: str):
-        """監視リストに追加 & Pollingに追加"""
+    def _add_to_watch(self, ctx: MessageContext, chat_mid: str) -> bool:
+        """監視リストに追加 & Pollingに追加。新規に追加したら True を返す
+        (メッセージ送信は呼び出し側で1通にまとめて行う。ここでは送らない)"""
         if not chat_mid:
-            return
+            return False
 
         # ストレージに追加
         self.watch_storage.add_watched(chat_mid)
 
         # Pollingに追加
-        self._add_to_polling(ctx, chat_mid)
+        return self._add_to_polling(ctx, chat_mid)
 
-    def _add_to_polling(self, ctx: MessageContext, chat_mid: str):
-        """Pollingに動的追加"""
+    def _add_to_polling(self, ctx: MessageContext, chat_mid: str) -> bool:
+        """Pollingに動的追加。新規に追加したら True を返す(メッセージは送らない)"""
         bot = ctx.bot
 
         # 既に監視中ならスキップ
         if chat_mid in bot.watched_chats:
-            return
+            return False
 
         # Bot の watched_chats に追加
         bot.watched_chats.append(chat_mid)
@@ -197,4 +213,6 @@ class JoinModule(BaseModule):
         # 実行中の Polling に動的追加
         if hasattr(bot.client, 'polling') and bot.client.polling:
             bot.client.polling.add_watched_chat(chat_mid)
-            ctx.reply(f"👁️ 監視開始: {chat_mid[:12]}...")
+            return True
+
+        return False

@@ -35,11 +35,12 @@ class _FakePolling:
         self.started = None
         self.stopped = False
 
-    def start(self, watched_chats=None, on_event=None, fetch_type=2):
+    def start(self, watched_chats=None, on_event=None, fetch_type=2, on_error=None):
         self.started = {
             "watched_chats": watched_chats,
             "on_event": on_event,
             "fetch_type": fetch_type,
+            "on_error": on_error,
         }
 
     def stop(self):

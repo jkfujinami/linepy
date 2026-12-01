@@ -15,8 +15,8 @@ Square (OpenChat) の既読状況を追跡・確認する。
 import logging
 from typing import Any, Dict, List
 
-from core.base import BaseModule
-from core.context import MessageContext, ReadContext
+from line_bot.core.base import BaseModule
+from line_bot.core.context import MessageContext, ReadContext
 
 logger = logging.getLogger("line_bot.read_checker")
 
@@ -75,6 +75,8 @@ class ReadCheckerModule(BaseModule):
 
         # !rp コマンド処理
         if ctx.command == "rp":
+            if not ctx.require_permission("rp.use"):
+                return True
             self._handle_command(ctx, ctx.command_args.strip(), message_id_int)
             return True  # コマンドは処理済み
 

@@ -8,7 +8,7 @@ Base module for LINE OC Bot
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING
 
-from .context import JoinContext, LeaveContext, MessageContext, ReadContext
+from .context import JoinContext, LeaveContext, MessageContext, ReadContext, RawEventContext
 
 if TYPE_CHECKING:
     from .bot import Bot
@@ -86,6 +86,19 @@ class BaseModule(ABC):
 
         Args:
             ctx: 退室コンテキスト
+        """
+        pass
+
+    def on_raw_event(self, ctx: RawEventContext) -> None:
+        """
+        RECEIVE_MESSAGE/既読/入室/退室 以外の全イベントを処理（オプション）。
+
+        Bot(..., receive_all_events=True) のときだけ呼ばれる
+        (デフォルトでは呼ばれない)。リアクション通知やメンバー情報更新通知
+        など、これまで黙って捨てられていたイベントを見たい場合に使う。
+
+        Args:
+            ctx: 生イベントコンテキスト
         """
         pass
 

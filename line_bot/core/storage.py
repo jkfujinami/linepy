@@ -1,224 +1,149 @@
 # -*- coding: utf-8 -*-
 """
-Storage module for LINE OC Bot
+Storage compatibility layer for LINE OC Bot.
 
-LiveJSON を使ったデータ永続化
+実体は domain/ (GlobalScope, OpenChatSpace, ChatRoom) と
+infra/repository.py (OpenChatRepository, GlobalRepository) に集約されている。
+既存の参照コード・テストを壊さないためのファサードを提供する。
 """
 
-from datetime import datetime
-from enum import IntEnum
+from __future__ import annotations
+
 from pathlib import Path
-from typing import Dict
+from typing import Any, Dict, Optional
 
-import livejson
-
-
-class Role(IntEnum):
-    """ユーザー権限レベル"""
-    BANNED = 0       # BAN済み
-    GUEST = 10       # ゲスト（制限あり）
-    MEMBER = 50      # 通常メンバー
-    TRUSTED = 70     # 信頼済み
-    MODERATOR = 80   # モデレーター
-    ADMIN = 90       # 管理者
-    OWNER = 100      # オーナー
-
-    @classmethod
-    def from_value(cls, value: int) -> "Role":
-        """値からRoleを取得（不正値はMEMBERを返す）"""
-        try:
-            return cls(value)
-        except ValueError:
-            return cls.MEMBER
-
-    @property
-    def display_name(self) -> str:
-        """表示用の名前"""
-        names = {
-            Role.BANNED: "🚫 BAN",
-            Role.GUEST: "👤 ゲスト",
-            Role.MEMBER: "👥 メンバー",
-            Role.TRUSTED: "⭐ 信頼済み",
-            Role.MODERATOR: "🛡️ モデレーター",
-            Role.ADMIN: "👑 管理者",
-            Role.OWNER: "🏠 オーナー",
-        }
-        return names.get(self, "❓ 不明")
+from line_bot.domain.ids import ChatMid, SquareMid
+from line_bot.domain.openchat import ChatRoom, GlobalScope, OpenChatSpace
+from line_bot.domain.policy import Role
+from line_bot.infra.repository import GlobalRepository, OpenChatRepository
 
 
 class ChatStorage:
-    """
-    チャット（部屋）ごとのデータストレージ (LiveJSON)
+    """ChatRoom (部屋コンテナ) への互換ファサード"""
 
-    部屋固有のデータ（既読チェッカー状態、設定等）を管理する。
-    ユーザー権限は SquareStorage で管理。
-    """
-
-    def __init__(self, chat_mid: str, data_dir: Path):
+    def __init__(
+        self,
+        chat_mid: str,
+        data_dir: Path,
+        *,
+        room: Optional[ChatRoom] = None,
+    ) -> None:
         self.chat_mid = chat_mid
-        self.file_path = data_dir / "chats" / f"{chat_mid}.json"
-        self.file_path.parent.mkdir(parents=True, exist_ok=True)
+        self.file_path = Path(data_dir) / "chats" / f"{chat_mid}.json"
+        self._room = room
+        self._fallback: Dict[str, Any] = {}
 
-        # LiveJSONで開く（なければ自動作成）
-        self._db = livejson.File(str(self.file_path))
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        if self._room is not None:
+            return self._room.get_setting(key, default)
+        return self._fallback.get(key, default)
 
-        # 初期構造を保証
-        if "settings" not in self._db:
-            self._db["settings"] = {}
-        if "chat_mid" not in self._db:
-            self._db["chat_mid"] = chat_mid
-
-    # ========== 設定操作 ==========
-
-    def get_setting(self, key: str, default=None):
-        """設定を取得"""
-        return self._db["settings"].get(key, default)
-
-    def set_setting(self, key: str, value) -> None:
-        """設定を保存"""
-        self._db["settings"][key] = value
+    def set_setting(self, key: str, value: Any) -> None:
+        if self._room is not None:
+            self._room.settings.set_raw(key, value)
+        else:
+            self._fallback[key] = value
 
 
 class SquareStorage:
-    """
-    Square（OC全体）単位のデータストレージ (LiveJSON)
+    """OpenChatSpace (OC独立コンテナ) への互換ファサード"""
 
-    ユーザー権限、統計など OC 全体で共有するデータを管理する。
-    同じ SquareMid 内の複数部屋で権限を共有できる。
-    """
-
-    def __init__(self, square_mid: str, data_dir: Path):
+    def __init__(
+        self,
+        square_mid: str,
+        data_dir: Path,
+        *,
+        space: Optional[OpenChatSpace] = None,
+    ) -> None:
         self.square_mid = square_mid
-        self.file_path = data_dir / "squares" / f"{square_mid}.json"
-        self.file_path.parent.mkdir(parents=True, exist_ok=True)
+        self.file_path = Path(data_dir) / "squares" / f"{square_mid}.json"
+        if space is None:
+            global_repo = GlobalRepository(Path(data_dir))
+            oc_repo = OpenChatRepository(Path(data_dir), global_repo.scope)
+            space = oc_repo.get_space(SquareMid(square_mid))
+        self._space = space
 
-        # LiveJSONで開く（なければ自動作成）
-        self._db = livejson.File(str(self.file_path))
-
-        # 初期構造を保証
-        if "users" not in self._db:
-            self._db["users"] = {}
-        if "settings" not in self._db:
-            self._db["settings"] = {}
-        if "square_mid" not in self._db:
-            self._db["square_mid"] = square_mid
-
-    # ========== ユーザー操作 ==========
+    @property
+    def space(self) -> OpenChatSpace:
+        return self._space
 
     def get_user(self, user_mid: str) -> dict:
-        """ユーザー情報を取得（なければ作成）"""
-        if user_mid not in self._db["users"]:
-            self._db["users"][user_mid] = {
-                "role": int(Role.MEMBER),
-                "message_count": 0,
-                "display_name": None,
-                "last_seen": None,
-                "joined_at": None,
-                "notes": None,
-            }
-        return self._db["users"][user_mid]
+        return self._space.members.get_or_create(user_mid).to_dict()
 
     def get_role(self, user_mid: str) -> Role:
-        """権限を取得"""
-        user = self.get_user(user_mid)
-        return Role.from_value(user.get("role", Role.MEMBER))
+        return self._space.members.get_role(user_mid)
 
     def set_role(self, user_mid: str, role: Role) -> None:
-        """権限を設定"""
-        user = self.get_user(user_mid)
-        user["role"] = int(role)
+        self._space.members.set_role(user_mid, role)
 
     def has_permission(self, user_mid: str, required: Role) -> bool:
-        """指定権限以上を持っているか"""
-        return self.get_role(user_mid) >= required
+        return self._space.members.get_role(user_mid) >= required
 
     def update_display_name(self, user_mid: str, name: str) -> None:
-        """表示名を更新"""
-        user = self.get_user(user_mid)
-        user["display_name"] = name
+        self._space.members.update_display_name(user_mid, name)
 
     def increment_message_count(self, user_mid: str) -> int:
-        """発言カウント +1"""
-        user = self.get_user(user_mid)
-        user["message_count"] = user.get("message_count", 0) + 1
-        user["last_seen"] = datetime.now().isoformat()
-        return user["message_count"]
+        return self._space.members.increment_message_count(user_mid)
 
     def get_message_count(self, user_mid: str) -> int:
-        """発言カウントを取得"""
-        return self.get_user(user_mid).get("message_count", 0)
+        rec = self._space.members.get(user_mid)
+        return rec.message_count if rec else 0
 
     def set_joined_at(self, user_mid: str) -> None:
-        """参加日時を設定（未設定の場合のみ）"""
-        user = self.get_user(user_mid)
-        if user.get("joined_at") is None:
-            user["joined_at"] = datetime.now().isoformat()
+        self._space.members.set_joined_at(user_mid)
 
-    # ========== 設定操作 ==========
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        return self._space.get_setting(key, default)
 
-    def get_setting(self, key: str, default=None):
-        """設定を取得"""
-        return self._db["settings"].get(key, default)
-
-    def set_setting(self, key: str, value) -> None:
-        """設定を保存"""
-        self._db["settings"][key] = value
-
-    # ========== 統計 ==========
+    def set_setting(self, key: str, value: Any) -> None:
+        self._space.settings.set_raw(key, value)
 
     def get_user_count(self) -> int:
-        """登録ユーザー数"""
-        return len(self._db["users"])
+        return self._space.members.count()
 
     def get_all_users(self) -> Dict[str, dict]:
-        """全ユーザーを取得"""
-        return dict(self._db["users"])
+        return self._space.members.to_dict()
 
 
 class GlobalStorage:
-    """
-    グローバル設定 (全OC共通)
+    """GlobalScope (全体コンテナ) への互換ファサード"""
 
-    グローバルBANリスト、全体管理者リストなどを管理する。
-    """
+    def __init__(
+        self,
+        data_dir: Path,
+        *,
+        scope: Optional[GlobalScope] = None,
+    ) -> None:
+        self.file_path = Path(data_dir) / "global.json"
+        if scope is None:
+            repo = GlobalRepository(Path(data_dir))
+            scope = repo.scope
+        self._scope = scope
 
-    def __init__(self, data_dir: Path):
-        self.file_path = data_dir / "global.json"
-        data_dir.mkdir(parents=True, exist_ok=True)
-
-        self._db = livejson.File(str(self.file_path))
-
-        # 初期構造を保証
-        if "banned_users" not in self._db:
-            self._db["banned_users"] = []
-        if "admins" not in self._db:
-            self._db["admins"] = []
+    @property
+    def scope(self) -> GlobalScope:
+        return self._scope
 
     def is_global_banned(self, user_mid: str) -> bool:
-        """グローバルBANされているか"""
-        return user_mid in self._db["banned_users"]
+        return self._scope.is_global_banned(user_mid)
 
     def add_global_ban(self, user_mid: str) -> None:
-        """グローバルBANに追加"""
-        if user_mid not in self._db["banned_users"]:
-            banned = list(self._db["banned_users"])
-            banned.append(user_mid)
-            self._db["banned_users"] = banned
+        self._scope.add_global_ban(user_mid)
 
     def remove_global_ban(self, user_mid: str) -> None:
-        """グローバルBANから削除"""
-        if user_mid in self._db["banned_users"]:
-            banned = list(self._db["banned_users"])
-            banned.remove(user_mid)
-            self._db["banned_users"] = banned
+        self._scope.remove_global_ban(user_mid)
 
     def is_global_admin(self, user_mid: str) -> bool:
-        """グローバル管理者か"""
-        return user_mid in self._db["admins"]
+        return self._scope.is_global_admin(user_mid)
 
     def add_global_admin(self, user_mid: str) -> None:
-        """グローバル管理者に追加"""
-        if user_mid not in self._db["admins"]:
-            admins = list(self._db["admins"])
-            admins.append(user_mid)
-            self._db["admins"] = admins
+        self._scope.add_global_admin(user_mid)
+
+
+__all__ = [
+    "Role",
+    "ChatStorage",
+    "SquareStorage",
+    "GlobalStorage",
+    "ChatMid",
+]

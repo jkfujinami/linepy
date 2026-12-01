@@ -20,7 +20,8 @@ import os
 import re
 import struct
 import time
-from typing import Dict, Optional, Tuple
+from dataclasses import dataclass
+from typing import Any, Dict, Optional, Tuple, Union
 
 from ..crypto.primitives import AES, PKCS1_OAEP, RSA, SHA1, xxh32_intdigest
 
@@ -136,6 +137,94 @@ def _pkcs7_unpad(buf: bytes) -> bytes:
 # ---------------------------------------------------------------------------
 # Auth token resolution (auth_token.ts port)
 # ---------------------------------------------------------------------------
+
+@dataclass
+class AuthTokenCredential:
+    """Structured auth token credential (port of linejs ``AuthTokenCredential``)."""
+
+    access_token: str
+    refresh_token: Optional[str] = None
+    expire: Optional[int] = None
+
+
+AuthTokenInput = Union[str, AuthTokenCredential, Dict[str, Any]]
+
+
+def _string_field(value: Any) -> Optional[str]:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped:
+            return stripped
+    return None
+
+
+def _number_field(value: Any) -> Optional[int]:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        import math
+
+        if math.isfinite(value):
+            return int(value)
+    return None
+
+
+def parse_auth_token_input(token_input: AuthTokenInput) -> AuthTokenCredential:
+    """Parse flexible auth token input (port of linejs ``parseAuthTokenInput``).
+
+    Accepts:
+    - ``AuthTokenCredential`` instance
+    - dict with ``accessToken`` / ``authToken`` / ``access_token`` (and optional
+      ``refreshToken`` / ``refresh_token``, ``expire``, or nested ``tokenV3IssueResult``)
+    - JSON string representing the same object
+    - Two-line string ``"<accessJwt>\\n<refreshJwt>"``
+    - Raw token string (JWT, ``mid:jwt``, primary access token, or auth key)
+    """
+    if isinstance(token_input, AuthTokenCredential):
+        return AuthTokenCredential(
+            access_token=token_input.access_token.strip(),
+            refresh_token=token_input.refresh_token.strip() if token_input.refresh_token else None,
+            expire=token_input.expire,
+        )
+
+    if isinstance(token_input, dict):
+        nested = token_input.get("tokenV3IssueResult")
+        nested_dict = nested if isinstance(nested, dict) else {}
+        access_token = (
+            _string_field(token_input.get("accessToken"))
+            or _string_field(token_input.get("access_token"))
+            or _string_field(token_input.get("authToken"))
+            or _string_field(token_input.get("auth_token"))
+            or _string_field(nested_dict.get("accessToken"))
+        )
+        if not access_token:
+            raise ValueError("auth token credential must contain accessToken")
+        refresh_token = (
+            _string_field(token_input.get("refreshToken"))
+            or _string_field(token_input.get("refresh_token"))
+            or _string_field(nested_dict.get("refreshToken"))
+        )
+        expire = _number_field(token_input.get("expire"))
+        return AuthTokenCredential(
+            access_token=access_token,
+            refresh_token=refresh_token,
+            expire=expire,
+        )
+
+    value = token_input.strip()
+    if not value:
+        return AuthTokenCredential(access_token=value)
+
+    lines = [line.strip() for line in value.splitlines() if line.strip()]
+    if len(lines) >= 2 and is_jwt(lines[0]) and is_jwt(lines[1]):
+        return AuthTokenCredential(access_token=lines[0], refresh_token=lines[1])
+
+    if value.startswith("{"):
+        parsed = json.loads(value)
+        if not isinstance(parsed, dict):
+            raise ValueError("auth token JSON must be an object")
+        return parse_auth_token_input(parsed)
+
+    return AuthTokenCredential(access_token=value)
+
 
 def _base64url_decode(value: str) -> bytes:
     normalized = value.replace("-", "+").replace("_", "/")

@@ -1,0 +1,13 @@
+{
+  "name": "luka-antigravity-sidecar",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Luka(line_bot)用の常駐サイドカー。antigravity-clientのgetModelResponseをlocalhost HTTPで橋渡しする。",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "antigravity-client": "github:jkfujinami/antigravity-client"
+  }
+}

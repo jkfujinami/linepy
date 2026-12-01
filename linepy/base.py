@@ -85,6 +85,7 @@ class BaseClient:
         # Wire LEGY transport token-lifecycle hooks (Phase 1 Step 2.3)
         self.request.on_next_access = self._on_next_access_token
         self.request.refresh_hook = self._legy_refresh_hook
+        self.request.on_unauthorized = self._on_unauthorized_device
 
         # Imported here rather than at module scope so that `import linepy`
         # stays cheap: the service modules pull in linepy.models.generated
@@ -145,6 +146,8 @@ class BaseClient:
         password: str,
         pincode: str = "114514",
         e2ee: bool = True,
+        v3: Optional[bool] = None,
+        skip_check: bool = False,
     ) -> str:
         """
         Login with email and password.
@@ -153,7 +156,9 @@ class BaseClient:
             email: LINE account email
             password: Account password
             pincode: 6-digit PIN code for verification
-            e2ee: Enable E2EE login
+            e2ee: Enable E2EE login (v1 flow only; v2 is always E2EE)
+            v3: Use v3/loginV2 flow (auto-detected from device if None)
+            skip_check: Skip ``get_profile()`` check in ``ready()``
 
         Returns:
             Auth token
@@ -163,6 +168,7 @@ class BaseClient:
             password=password,
             pincode=pincode,
             e2ee=e2ee,
+            v3=v3,
         )
         self.set_auth_token(auth_token)
 
@@ -179,32 +185,34 @@ class BaseClient:
         except Exception as exc:
             logger.warning("verify_login_key failed: %s", exc)
 
-        # Get profile
-        self.profile = self.get_profile()
-        self.mid = self.profile.mid
+        # Validate & emit "ready" (synced with linejs Login.ready)
+        self.login_handler.ready(skip_check=skip_check)
 
-        logger.info("Logged in as: %s", self.profile.display_name)
+        if self.profile is not None:
+            logger.info("Logged in as: %s", getattr(self.profile, "display_name", self.mid))
         return auth_token
 
-    def login_with_qr(self, v3: Optional[bool] = None, save: bool = True) -> str:
+    def login_with_qr(
+        self,
+        v3: Optional[bool] = None,
+        save: bool = True,
+        skip_check: bool = False,
+    ) -> str:
         """
         Login with QR code.
 
         Args:
             v3: Use v3 login (auto-detected if None)
             save: Save token to storage
+            skip_check: Skip ``get_profile()`` check in ``ready()``
 
         Returns:
             Auth token
         """
         auth_token = self.login_handler.login_with_qr(v3=v3)
-        self.set_auth_token(auth_token)
+        self.set_auth_token(auth_token, save=save)
 
-        # Save auth token explicitly
-        if save:
-            self.token_manager.auth_token = auth_token
-
-        # Save login result (for refresh token etc.)
+        # Save login result (for refresh token, expire, mid, qr_cert)
         last_response = getattr(self.login_handler, "_last_login_response", None)
         if save and last_response:
             self.token_manager.save_login_result(last_response)
@@ -216,82 +224,118 @@ class BaseClient:
         except Exception as exc:
             logger.warning("verify_login_key failed: %s", exc)
 
-        # Get profile
-        self.profile = self.get_profile()
-        self.mid = self.profile.mid
+        # Validate & emit "ready" (synced with linejs Login.ready)
+        self.login_handler.ready(skip_check=skip_check)
 
         # Save MID
-        if save:
+        if save and self.mid:
             self.token_manager.mid = self.mid
 
-        logger.info("Logged in as: %s", self.profile.display_name)
+        if self.profile is not None:
+            logger.info("Logged in as: %s", getattr(self.profile, "display_name", self.mid))
         return auth_token
 
-    def login_with_token(self, auth_token: str, save: bool = True):
+    def login_with_token(
+        self,
+        auth_token: Any,
+        save: bool = True,
+        skip_check: bool = False,
+    ):
         """
-        Login with existing auth token.
+        Login with existing auth token (raw string, V3 JSON, two-line JWT,
+        dict, or ``AuthTokenCredential`` -- synced with linejs ``parseAuthTokenInput``).
 
         Args:
-            auth_token: LINE auth token
-            save: Save token to storage
+            auth_token: LINE auth token or credential object/JSON
+            save: Save token/refresh_token/expire to storage
+            skip_check: Skip ``get_profile()`` check in ``ready()``
         """
-        self.set_auth_token(auth_token)
+        self.login_handler.login_with_token(auth_token, save=save)
 
-        # Save token
-        if save:
-            self.token_manager.auth_token = auth_token
-
-        # Get profile
-        self.profile = self.get_profile()
-        self.mid = self.profile.mid
+        # Validate & emit "ready"
+        self.login_handler.ready(skip_check=skip_check)
 
         # Save MID
-        if save:
+        if save and self.mid:
             self.token_manager.mid = self.mid
 
-        logger.info("Logged in as: %s", self.profile.display_name)
+        if self.profile is not None:
+            logger.info("Logged in as: %s", getattr(self.profile, "display_name", self.mid))
 
-    def auto_login(self) -> bool:
+    def auto_login(self, auto_refresh: bool = True) -> bool:
         """
         Automatically login using saved token.
+
+        If the stored access token has expired on a secondary device and a
+        ``refresh_token`` is stored, automatically refreshes before giving up.
 
         Returns:
             True if login was successful, False if no valid token
         """
-        if not self.token_manager.is_token_valid():
-            return False
+        from .config import PRIMARY_DEVICES
 
         token = self.token_manager.auth_token
+        if not self.token_manager.is_token_valid():
+            if (
+                auto_refresh
+                and self.device not in PRIMARY_DEVICES
+                and self.token_manager.refresh_token
+            ):
+                try:
+                    if token:
+                        self.set_auth_token(token, save=False)
+                    token = self.refresh_access_token()
+                except Exception as exc:
+                    logger.warning("Auto-login token refresh failed: %s", exc)
+                    return False
+            else:
+                return False
+
         if not token:
             return False
 
         try:
-            self.set_auth_token(token)
+            self.set_auth_token(token, save=False)
 
-            # Verify token by getting profile
-            self.profile = self.get_profile()
-            self.mid = self.profile.mid
+            # Verify token by getting profile and emit "ready"
+            self.login_handler.ready(skip_check=False)
 
-            logger.info("Auto-logged in as: %s", self.profile.display_name)
+            if self.profile is not None:
+                logger.info("Auto-logged in as: %s", getattr(self.profile, "display_name", self.mid))
             return True
         except Exception as e:
             logger.warning("Auto-login failed: %s", e)
             return False
 
-    def logout(self, clear_storage: bool = True):
+    def logout(self, clear_storage: bool = True, remote: bool = False):
         """
         Logout and optionally clear stored credentials.
 
         Args:
             clear_storage: Clear stored tokens
+            remote: Also call server-side ``logoutZ`` (/RS4) matching linejs
         """
+        if remote and self.auth_token:
+            try:
+                self.auth_service.logout_z()
+            except Exception as exc:
+                logger.warning("Remote logoutZ failed: %s", exc)
+
+        self.stop_push()
+        self.stop_polling()
+
+        old_profile = self.profile
         self.auth_token = None
         self.mid = None
         self.profile = None
         self.request.auth_token = None
+        self.request._legy_transport = None
 
         if clear_storage:
             self.token_manager.clear()
+
+        if old_profile is not None:
+            self.emit("end", old_profile)
 
     def close(self):
         """Close client connections"""
@@ -310,16 +354,27 @@ class BaseClient:
         """Check if client is logged in"""
         return self.auth_token is not None
 
-    def set_auth_token(self, token: str):
-        """Set authentication token for requests"""
+    def set_auth_token(self, token: str, save: bool = True):
+        """Set authentication token for requests and emit ``update:authtoken``."""
         self.auth_token = token
         self.request.auth_token = token
-        self.token_manager.auth_token = token
+        if save:
+            self.token_manager.auth_token = token
+        self.emit("update:authtoken", token)
 
     def _on_next_access_token(self, token: str) -> None:
         """Handle server-issued ``x-line-next-access`` rotation."""
         if token and token != self.auth_token:
             self.set_auth_token(token)
+
+    def _on_unauthorized_device(self) -> None:
+        """Handle ``NOT_AUTHORIZED_DEVICE`` matching linejs (clear token & emit ``end``)."""
+        old_profile = self.profile
+        self.auth_token = None
+        self.request.auth_token = None
+        self.request._legy_transport = None
+        if old_profile is not None:
+            self.emit("end", old_profile)
 
     def _legy_refresh_hook(self) -> bool:
         """Refresh callback invoked when a request hits MUST_REFRESH_V3_TOKEN."""
@@ -338,10 +393,10 @@ class BaseClient:
 
     def refresh_access_token(self) -> str:
         """
-        Refresh the current access token.
+        Refresh the current access token (synced with linejs ``AuthService.tryRefreshToken``).
 
-        Using the stored refresh token, it fetches a new access token
-        and updates the client authentication state.
+        Using the stored refresh token, fetches a new access token and persists
+        the rotated refresh token and new expiration timestamp.
 
         NOTE: Disabled for Primary Devices (ANDROID, IOS) to avoid
         session conflicts with the actual physical device.
@@ -349,6 +404,8 @@ class BaseClient:
         Returns:
             New access token string
         """
+        import time
+
         from .config import PRIMARY_DEVICES
 
         if self.device in PRIMARY_DEVICES:
@@ -362,8 +419,6 @@ class BaseClient:
 
         refresh_token = self.token_manager.refresh_token
         if not refresh_token:
-            # 抽出したトークン(JWT)からリフレッシュトークンを取り出すロジックが必要だが
-            # 現状はrefresh_tokenとして保存されていることを前提とする
             raise LineException(0, "No refresh token available")
 
         try:
@@ -375,15 +430,20 @@ class BaseClient:
             if new_access_token:
                 logger.info("Access token refreshed")
                 self.set_auth_token(new_access_token)
+                # Ensure LEGY session key renegotiates with the refreshed token
+                self.request._legy_transport = None
 
             if new_refresh_token:
                 logger.info("Refresh token updated")
                 self.token_manager.refresh_token = new_refresh_token
-            else:
-                # リフレッシュトークンが変わらない場合もあるが、Durationだけ更新されるかも
-                pass
 
-            return new_access_token
+            duration = getattr(response, "duration_until_refresh_in_sec", 0) or 0
+            issued_at = getattr(response, "token_issue_time_epoch_sec", 0) or 0
+            if duration > 0:
+                base_ts = issued_at if issued_at > 0 else int(time.time())
+                self.token_manager.expire = base_ts + duration
+
+            return new_access_token or ""
 
         except Exception as e:
             raise LineException(0, f"Failed to refresh token: {e}")
@@ -430,7 +490,13 @@ class BaseClient:
 
     # ========== Polling (High-frequency alternative) ==========
 
-    def start_polling(self, chat_mids: List[str], on_event: Callable = None, fetch_type: int = 2):
+    def start_polling(
+        self,
+        chat_mids: List[str],
+        on_event: Callable = None,
+        fetch_type: int = 2,
+        on_error: Optional[Callable[[str, Exception], None]] = None,
+    ):
         """
         Start high-frequency polling for Square events.
 
@@ -441,6 +507,10 @@ class BaseClient:
             chat_mids: Square chat MIDs to watch
             on_event: Callback function(service_type, event_data)
             fetch_type: 1=Default, 2=Prefetch By Server (recommended)
+            on_error: Callback function(chat_mid, exception), called
+                whenever a watched chat's fetch fails (e.g. a 404 after
+                being kicked). See PollingManager.start / ChatWorker for
+                what this does and doesn't do on its own.
         """
         from .realtime.polling import PollingManager
 
@@ -451,6 +521,7 @@ class BaseClient:
             watched_chats=chat_mids,
             on_event=on_event,
             fetch_type=fetch_type,
+            on_error=on_error,
         )
 
     def stop_polling(self):
@@ -597,6 +668,74 @@ class BaseClient:
                     e2ee=True,
                 )
             raise
+
+    # ========== Media sending ==========
+    # 本家 (linejs) の Square#sendImage/#sendVideo/#sendAudio と同じ流儀:
+    # OBS へ oid 無し (reqseq モード) でアップロードすると、サーバ側が
+    # メッセージ自体を生成してくれる。そのため別途 sendMessage は不要。
+    # (linejs: packages/linejs/client/features/square/mod.ts の #sendMedia)
+
+    def send_image(self, to: str, path, filename: Optional[str] = None) -> Any:
+        """
+        Send an image.
+
+        Args:
+            to: Target mid. Square chat (``m...``) uploads plain to OBS;
+                Talk (``u.../c...``) goes through E2EE media upload.
+            path: File path, or raw bytes.
+            filename: Optional filename override.
+
+        Returns:
+            Upload result (dict with objId/objHash for square chats).
+        """
+        return self._send_media(to, path, "image", filename=filename)
+
+    def send_video(self, to: str, path, filename: Optional[str] = None) -> Any:
+        """Send a video. See :meth:`send_image` for target format."""
+        return self._send_media(to, path, "video", filename=filename)
+
+    def send_audio(self, to: str, path, filename: Optional[str] = None) -> Any:
+        """Send an audio/voice message. See :meth:`send_image` for target format."""
+        return self._send_media(to, path, "audio", filename=filename)
+
+    def send_file(self, to: str, path, filename: Optional[str] = None) -> Any:
+        """Send a file. See :meth:`send_image` for target format."""
+        return self._send_media(to, path, "file", filename=filename)
+
+    def _send_media(
+        self,
+        to: str,
+        path,
+        content_type: str,
+        filename: Optional[str] = None,
+    ) -> Any:
+        """Internal media sender.
+
+        Square chats (``m...``) upload plain to OBS; Talk targets (``u...`` /
+        ``c...``) go through E2EE media upload.
+        """
+        if to.startswith("m"):
+            return self.obs.upload_obj_square_chat(
+                square_chat_mid=to,
+                path_or_bytes=path,
+                content_type=content_type,
+                filename=filename,
+            )
+        if to[:1] in ("u", "c"):
+            if isinstance(path, (bytes, bytearray)):
+                data = bytes(path)
+            else:
+                with open(path, "rb") as f:
+                    data = f.read()
+                if not filename:
+                    import os as _os
+                    filename = _os.path.basename(path)
+            return self.obs.upload_media_by_e2ee(
+                data=data, o_type=content_type, to=to, filename=filename
+            )
+        raise NotImplementedError(
+            "Media sending supports Square chats (m...) and Talk (u.../c...) only"
+        )
 
     # ========== Compact message protocol (/CA5, /ECA5) ==========
 

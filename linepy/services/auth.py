@@ -3,11 +3,12 @@ from .base import ServiceBase
 
 
 class AuthService(ServiceBase):
-    """Auth Service for token management."""
+    """Auth Service for token management (synced with linejs base/service/auth/mod.ts)."""
 
-    # 標準のエンドポイント (必要に応じて設定)
-    ENDPOINT = "/EXT/auth/tokenrefresh/v1"
-    PROTOCOL = 4  # TCompactProtocol (推定)
+    ENDPOINT = "/AS4"
+    TOKEN_REFRESH_ENDPOINT = "/EXT/auth/tokenrefresh/v1"
+    LOGOUT_ENDPOINT = "/RS4"
+    PROTOCOL = 4  # TCompactProtocol
 
     def refresh(
         self,
@@ -37,7 +38,7 @@ class AuthService(ServiceBase):
             METHOD_NAME,
             params,
             response_model=RefreshAccessTokenResponse,
-            endpoint="/EXT/auth/tokenrefresh/v1"
+            endpoint=self.TOKEN_REFRESH_ENDPOINT,
         )
 
     def reportRefreshedAccessToken(
@@ -45,7 +46,7 @@ class AuthService(ServiceBase):
         access_token: str
     ) -> None:
         """
-        Report that access token was refreshed (if required).
+        Report that access token was refreshed (sent to /AS4, matching linejs).
         """
         METHOD_NAME = "reportRefreshedAccessToken"
 
@@ -60,5 +61,30 @@ class AuthService(ServiceBase):
         return self._call(
             METHOD_NAME,
             params,
-            endpoint="/EXT/auth/tokenrefresh/v1"
+            endpoint=self.ENDPOINT,
         )
+
+    def logout_z(self) -> bool:
+        """
+        Server-side logout via ``logoutZ`` on ``/RS4`` (port of linejs ``AuthService.logoutZ``).
+        """
+        # Compact Thrift call for logoutZ() with zero args:
+        # 0x82 0x21 0x00 0x07 "logoutZ" 0x00
+        payload = bytes([
+            0x82, 0x21, 0x00, 0x07, 0x6C, 0x6F, 0x67, 0x6F, 0x75, 0x74, 0x5A, 0x00,
+        ])
+        response = self.client.request.request(
+            path=self.LOGOUT_ENDPOINT,
+            data=payload,
+            protocol=self.PROTOCOL,
+        )
+        if isinstance(response, dict) and "error" in response:
+            err = response["error"]
+            from ..exceptions import LineException
+
+            raise LineException(
+                code=err.get("code", -1),
+                message=err.get("message", "logoutZ failed"),
+                metadata=err.get("metadata"),
+            )
+        return True if response is None else bool(response)

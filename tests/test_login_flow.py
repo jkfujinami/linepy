@@ -13,9 +13,10 @@ import tempfile
 
 import pytest
 
-from linepy.auth.login import registration_auth_endpoint
+from linepy.auth.login import registration_auth_endpoint, registration_auth_protocol
 from linepy.base import BaseClient
 from linepy.crypto.primitives import AES
+from linepy.exceptions import LoginError
 from linepy.models import (
     LoginResponse,
     PinCodeResponse,
@@ -25,7 +26,8 @@ from linepy.models import (
     QRSessionResponse,
     RSAKeyInfo,
 )
-from linepy.protocol.thrift import ThriftReader
+from linepy.protocol.legy import AuthTokenCredential, parse_auth_token_input
+from linepy.protocol.thrift import CompactReader, ThriftReader
 
 
 @pytest.fixture
@@ -115,13 +117,33 @@ def test_login_v2_fields_are_omitted_on_the_wire(client):
     assert struct[7] == "DESKTOPWIN"
 
 
-def test_confirm_e2ee_login_wire_format(android_client):
-    lh = android_client.login_handler
+def test_confirm_e2ee_login_wire_format(android_client, client):
+    # ANDROID -> /api/v4p/rs with Compact protocol (4) (linejs PR #264)
+    lh_android = android_client.login_handler
     captured = {}
 
-    def fake_request(path, data, protocol=4, timeout=None, extra_headers=None):
+    def fake_request_compact(path, data, protocol=4, timeout=None, extra_headers=None):
         captured["path"] = path
         captured["protocol"] = protocol
+        r = CompactReader(data)
+        r.read_message_begin()
+        captured["struct"] = r.read_struct()
+        return "NEWVERIFIER"
+
+    android_client.request.request = fake_request_compact
+    result = lh_android.confirm_e2ee_login("verifierABC", b"devsecretbytes")
+    assert result == "NEWVERIFIER"
+    assert captured["path"] == "/api/v4p/rs"
+    assert captured["protocol"] == 4
+    assert captured["struct"][1] == "verifierABC"
+
+    # DESKTOPWIN -> /api/v3p/rs with Binary protocol (3)
+    lh_win = client.login_handler
+    captured_win = {}
+
+    def fake_request_binary(path, data, protocol=4, timeout=None, extra_headers=None):
+        captured_win["path"] = path
+        captured_win["protocol"] = protocol
         r = ThriftReader(data)
         r.read_message_begin()
         out = {}
@@ -130,15 +152,15 @@ def test_confirm_e2ee_login_wire_format(android_client):
             if ftype == 0:
                 break
             out[fid] = r.read_value(ftype)
-        captured["struct"] = out
-        return "NEWVERIFIER"
+        captured_win["struct"] = out
+        return "NEWVERIFIER_WIN"
 
-    android_client.request.request = fake_request
-    result = lh.confirm_e2ee_login("verifierABC", b"devsecretbytes")
-    assert result == "NEWVERIFIER"
-    assert captured["path"] == "/api/v4p/rs"  # ANDROID -> v4p
-    assert captured["protocol"] == 3
-    assert captured["struct"][1] == "verifierABC"
+    client.request.request = fake_request_binary
+    res_win = lh_win.confirm_e2ee_login("verifierWIN", b"devsecretbytes")
+    assert res_win == "NEWVERIFIER_WIN"
+    assert captured_win["path"] == "/api/v3p/rs"
+    assert captured_win["protocol"] == 3
+    assert captured_win["struct"][1] == "verifierWIN"
 
 
 def test_respond_e2ee_login_request_structure(client):
@@ -692,3 +714,181 @@ def test_login_with_email_calls_verify_login_key(client):
 
     client.login_with_email("a@b.com", "password1")
     assert verify_calls == [1]
+
+
+# ----------------------------------------- linejs v3.6.13 parity additions
+
+def test_registration_auth_protocol_matches_linejs():
+    assert registration_auth_protocol("ANDROID") == 4
+    assert registration_auth_protocol("ANDROIDSECONDARY") == 4
+    assert registration_auth_protocol("DESKTOPWIN") == 3
+    assert registration_auth_protocol("DESKTOPMAC") == 3
+    assert registration_auth_protocol("IOS") == 3
+    assert registration_auth_protocol("IOSIPAD") == 3
+
+
+@pytest.mark.parametrize(
+    "device,expected_path,expected_protocol",
+    [
+        ("ANDROID", "/api/v4p/rs", 4),
+        ("ANDROIDSECONDARY", "/api/v4p/rs", 4),
+        ("DESKTOPWIN", "/api/v3p/rs", 3),
+        ("IOS", "/api/v3p/rs", 3),
+    ],
+)
+def test_login_v2_and_confirm_use_device_registration_protocol(
+    device, expected_path, expected_protocol
+):
+    c = BaseClient(device=device, storage=os.path.join(tempfile.mkdtemp(), "s.json"))
+    calls = []
+
+    def fake_req(path, method, params, protocol=4, timeout=None, extra_headers=None, response_model=None):
+        calls.append((method, path, protocol))
+        return {}
+
+    c.login_handler._request = fake_req
+    c.login_handler._login_v2_raw("k", "enc", None, None, None, "loginV2")
+    c.login_handler.confirm_e2ee_login("ver", b"sec")
+    assert calls == [
+        ("loginV2", expected_path, expected_protocol),
+        ("confirmE2EELogin", expected_path, expected_protocol),
+    ]
+
+
+def test_ready_skip_check_and_default_emit(client):
+    # No token -> LoginError
+    with pytest.raises(LoginError):
+        client.login_handler.ready()
+
+    # skip_check=True preserves cached profile without calling get_profile
+    cached = type("P", (), {"mid": "ucached", "display_name": "Cached"})()
+    client.auth_token = "tok"
+    client.profile = cached
+    fetched = []
+    ready_events = []
+    client.get_profile = lambda: fetched.append(1) or type("P", (), {"mid": "userver", "display_name": "Srv"})()
+    client.on("ready", lambda p: ready_events.append(p))
+
+    client.login_handler.ready(skip_check=True)
+    assert fetched == []
+    assert client.profile is cached
+    assert client.mid == "ucached"
+    assert ready_events == [cached]
+
+    # Default ready() fetches profile and emits "ready"
+    client.login_handler.ready()
+    assert fetched == [1]
+    assert client.mid == "userver"
+    assert len(ready_events) == 2
+
+
+def test_certificates_persist_across_client_restarts():
+    storage_path = os.path.join(tempfile.mkdtemp(), "certs.json")
+    c1 = BaseClient(device="DESKTOPWIN", storage=storage_path)
+    c1.login_handler.register_cert("user@example.com", "EMAIL_CERT_1")
+    c1.login_handler.register_qr_cert("QR_CERT_1")
+
+    c2 = BaseClient(device="DESKTOPWIN", storage=storage_path)
+    assert c2.login_handler.get_cert("user@example.com") == "EMAIL_CERT_1"
+    assert c2.login_handler.get_qr_cert() == "QR_CERT_1"
+
+
+def test_parse_auth_token_input_and_login_with_token_v3_json(client):
+    import json as _json
+
+    def _make_jwt(payload):
+        h = base64.urlsafe_b64encode(_json.dumps({"alg": "none"}).encode()).decode().rstrip("=")
+        p = base64.urlsafe_b64encode(_json.dumps(payload).encode()).decode().rstrip("=")
+        return f"{h}.{p}.sig"
+
+    at = _make_jwt({"ver": "3.1", "scp": "LINE_AUTH"})
+    rt = _make_jwt({"ver": "3.1", "scp": "LINE_AUTH_REFRESH"})
+
+    # 1. JSON string
+    cred = parse_auth_token_input(_json.dumps({"accessToken": at, "refreshToken": rt, "expire": 9999999999}))
+    assert cred == AuthTokenCredential(access_token=at, refresh_token=rt, expire=9999999999)
+
+    # 2. Two-line JWT string
+    cred2 = parse_auth_token_input(f"{at}\n{rt}")
+    assert cred2.access_token == at and cred2.refresh_token == rt
+
+    # 3. login_with_token persists refresh_token & expire and emits update:authtoken + ready
+    events = []
+    client.on("update:authtoken", lambda t: events.append(("token", t)))
+    client.on("ready", lambda p: events.append(("ready", p.mid)))
+    client.get_profile = lambda: type("P", (), {"mid": "uToken", "display_name": "Tok"})()
+
+    client.login_with_token(_json.dumps({"accessToken": at, "refreshToken": rt, "expire": 1999999999}))
+    assert client.auth_token == at
+    assert client.token_manager.refresh_token == rt
+    assert client.token_manager.expire == 1999999999
+    assert ("token", at) in events
+    assert ("ready", "uToken") in events
+
+
+def test_refresh_access_token_updates_expire_and_auto_login_recovers():
+    storage_path = os.path.join(tempfile.mkdtemp(), "refresh.json")
+    c = BaseClient(device="DESKTOPWIN", storage=storage_path)
+    c.token_manager.auth_token = "OLD_TOKEN"
+    c.token_manager.refresh_token = "RT_1"
+    c.token_manager.expire = 1  # expired in the past
+
+    fake_resp = type(
+        "RATR",
+        (),
+        {
+            "access_token": "NEW_TOKEN",
+            "refresh_token": "RT_2",
+            "token_issue_time_epoch_sec": 2000000000,
+            "duration_until_refresh_in_sec": 86400,
+        },
+    )()
+    c.auth_service.refresh = lambda rt: fake_resp if rt == "RT_1" else None
+    c.get_profile = lambda: type("P", (), {"mid": "uRefreshed", "display_name": "Ref"})()
+
+    assert c.auto_login() is True
+    assert c.auth_token == "NEW_TOKEN"
+    assert c.token_manager.refresh_token == "RT_2"
+    assert c.token_manager.expire == 2000086400
+    assert c.mid == "uRefreshed"
+
+
+def test_auth_service_endpoints_and_logout_z(client):
+    captured = []
+    client.auth_service._call = lambda method, params, response_model=None, endpoint=None: (
+        captured.append((method, endpoint))
+    )
+    client.auth_service.reportRefreshedAccessToken("TOK")
+    assert captured == [("reportRefreshedAccessToken", "/AS4")]
+
+    raw_calls = []
+    client.request.request = lambda path, data, protocol=4, **kw: raw_calls.append((path, data, protocol)) or True
+    assert client.auth_service.logout_z() is True
+    assert raw_calls[0][0] == "/RS4"
+    assert raw_calls[0][2] == 4
+    assert b"logoutZ" in raw_calls[0][1]
+
+
+def test_request_parse_error_omits_headers_and_body(client):
+    """Synced with linejs PR #261: Thrift decode errors must not expose
+    headers (x-line-next-access) or raw body bytes."""
+    import httpx
+
+    req = httpx.Request("POST", "https://legy.line-apps.com/S4")
+    bad_resp = httpx.Response(
+        200,
+        headers={"x-line-next-access": "SECRET_NEXT_TOKEN_SHOULD_NOT_LEAK"},
+        content=b"\xff\xfe\xfd_corrupt_body",
+        request=req,
+    )
+    client.request._http.post = lambda *a, **kw: bad_resp
+    client.request.legy_encrypted = False
+
+    with pytest.raises(RuntimeError) as ei:
+        client.request.request(path="/S4", data=b"\x00", protocol=4)
+
+    msg = str(ei.value)
+    assert "status=200" in msg
+    assert "bodyLength=16" in msg
+    assert "SECRET_NEXT_TOKEN_SHOULD_NOT_LEAK" not in msg
+    assert "corrupt_body" not in msg

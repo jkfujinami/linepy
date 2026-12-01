@@ -27,6 +27,7 @@ from ..models.custom.login import (
     QRSessionResponse,
     RSAKeyInfo,
 )
+from ..protocol.legy import AuthTokenCredential, AuthTokenInput, parse_auth_token_input
 
 if TYPE_CHECKING:
     from ..base import BaseClient
@@ -58,6 +59,15 @@ def registration_auth_endpoint(device: str) -> str:
     the legacy ``/api/v3p/rs``.
     """
     return "/api/v4p/rs" if device in ("ANDROID", "ANDROIDSECONDARY") else "/api/v3p/rs"
+
+
+def registration_auth_protocol(device: str) -> int:
+    """Port of 本家 ``registrationAuthProtocol`` (linejs PR #264).
+
+    ``/api/v4p/rs`` speaks Thrift Compact protocol (4); ``/api/v3p/rs``
+    speaks Thrift Binary protocol (3).
+    """
+    return 4 if registration_auth_endpoint(device) == "/api/v4p/rs" else 3
 
 
 class Login:
@@ -96,24 +106,80 @@ class Login:
         """``registrationAuthEndpoint(this.client.device)``."""
         return registration_auth_endpoint(self.client.device)
 
+    def auth_protocol(self) -> int:
+        """``registrationAuthProtocol(this.client.device)``."""
+        return registration_auth_protocol(self.client.device)
+
     # ========== Certificate Management ==========
     # registerCert / getCert / registerQrCert / getQrCert
+    # Synced with linejs: persisted to client.storage rather than memory-only.
 
-    def register_cert(self, email: str, cert: str):
-        """Save certificate for future logins (``registerCert``)."""
-        self._cert_cache[f"cert:{email}"] = cert
+    def register_cert(self, email: str, cert: str) -> None:
+        """Save certificate for future email logins (``registerCert``)."""
+        key = f"cert:{email}"
+        self._cert_cache[key] = cert
+        storage = getattr(self.client, "storage", None)
+        if storage is not None:
+            storage.set(key, cert)
 
     def get_cert(self, email: str) -> Optional[str]:
-        """Get saved certificate (``getCert``)."""
-        return self._cert_cache.get(f"cert:{email}")
+        """Get saved email login certificate (``getCert``)."""
+        key = f"cert:{email}"
+        storage = getattr(self.client, "storage", None)
+        if storage is not None:
+            stored = storage.get(key)
+            if isinstance(stored, str) and stored:
+                return stored
+        return self._cert_cache.get(key)
 
-    def register_qr_cert(self, cert: str):
+    def register_qr_cert(self, cert: str) -> None:
         """Save QR login certificate (``registerQrCert``)."""
         self._qr_cert = cert
+        tm = getattr(self.client, "token_manager", None)
+        if tm is not None:
+            tm.qr_cert = cert
+        else:
+            storage = getattr(self.client, "storage", None)
+            if storage is not None:
+                storage.set("qr_cert", cert)
 
     def get_qr_cert(self) -> Optional[str]:
-        """Get saved QR certificate (``getQrCert``)."""
+        """Get saved QR login certificate (``getQrCert``)."""
+        tm = getattr(self.client, "token_manager", None)
+        if tm is not None and tm.qr_cert:
+            return tm.qr_cert
+        storage = getattr(self.client, "storage", None)
+        if storage is not None:
+            stored = storage.get("qr_cert") or storage.get("qrCert")
+            if isinstance(stored, str) and stored:
+                return stored
         return self._qr_cert
+
+    # ========== Readiness check (port of linejs Login.ready) ==========
+
+    def ready(self, skip_check: bool = False) -> Any:
+        """Mark the client ready (port of linejs ``Login.ready``).
+
+        By default calls ``client.get_profile()`` to validate the token and
+        populate ``client.profile``/``client.mid``, then emits ``"ready"``.
+        Pass ``skip_check=True`` to reuse an already populated
+        ``client.profile`` without an extra network round-trip.
+        """
+        if not self.client.auth_token:
+            raise LoginError("NotAuthorized: try login first")
+
+        if skip_check:
+            if self.client.profile is not None:
+                mid = getattr(self.client.profile, "mid", None)
+                if mid:
+                    self.client.mid = mid
+                self.client.emit("ready", self.client.profile)
+            return self.client.profile
+
+        self.client.profile = self.client.get_profile()
+        self.client.mid = getattr(self.client.profile, "mid", None)
+        self.client.emit("ready", self.client.profile)
+        return self.client.profile
 
     # ========== RSA ==========
 
@@ -161,10 +227,19 @@ class Login:
 
     # ========== Top-level login dispatch ==========
 
-    def login_with_token(self, auth_token: str):
+    def login_with_token(
+        self, auth_token: AuthTokenInput, save: bool = True
+    ) -> AuthTokenCredential:
         """Login with an existing auth token (matches the ``authToken``
-        branch of 本家's ``login()``)."""
-        self.client.set_auth_token(auth_token)
+        branch of 本家's ``login()`` including V3 JSON / multi-line JWT parsing)."""
+        credential = parse_auth_token_input(auth_token)
+        self.client.set_auth_token(credential.access_token, save=save)
+        if save:
+            if credential.refresh_token:
+                self.client.token_manager.refresh_token = credential.refresh_token
+            if credential.expire is not None:
+                self.client.token_manager.expire = credential.expire
+        return credential
 
     def login_with_email(
         self,
@@ -435,7 +510,7 @@ class Login:
             path=self.auth_endpoint(),
             method="confirmE2EELogin",
             params=[[11, 1, verifier], [11, 2, device_secret]],
-            protocol=3,
+            protocol=self.auth_protocol(),
         )
 
     def respond_e2ee_login_request(
@@ -530,7 +605,7 @@ class Login:
             path=self.auth_endpoint(),
             method=method,
             params=params,
-            protocol=3,
+            protocol=self.auth_protocol(),
             response_model=LoginResponse,
         )
 
@@ -552,7 +627,7 @@ class Login:
             path=self.auth_endpoint(),
             method=method,
             params=params,
-            protocol=3,
+            protocol=self.auth_protocol(),
             response_model=None,
         )
 

@@ -274,9 +274,10 @@ class TokenManager:
         if mid:
             self.mid = mid
 
-        # Extract QR certificate (field 1)
-        if response.get(1):
-            self.qr_cert = response[1]
+        # Extract QR certificate (field 1 -- supports both int and str keys)
+        qr_cert = field(response, 1)
+        if qr_cert:
+            self.qr_cert = qr_cert
 
     def clear(self) -> None:
         """Clear all stored tokens"""

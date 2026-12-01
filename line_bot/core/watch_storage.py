@@ -42,9 +42,15 @@ class WatchStorage:
     def _read(self) -> Dict[str, Any]:
         try:
             with open(self.path, "r", encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
         except (OSError, json.JSONDecodeError):
-            return {"watched": [], "pending": []}
+            data = {}
+
+        # 既存ファイルが古い/壊れていて "watched"/"pending" キーが
+        # 欠けている場合でも動くように、常にスキーマを保証する。
+        data.setdefault("watched", [])
+        data.setdefault("pending", [])
+        return data
 
     def _write(self, data: Dict[str, Any]):
         with open(self.path, "w", encoding="utf-8") as f:

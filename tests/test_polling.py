@@ -169,137 +169,112 @@ def test_chat_worker_initialises_a_missing_token(client):
     assert client.token_manager.get_square_sync_token(CHAT) == "TOK1"
 
 
-# ---- ChatWorker: recovering from "not a member of this chat" ------------
+# ---- ChatWorker: reporting failures via on_error, not acting on them ------
 #
 # fetchSquareChatEvents answers a kick (or a rebuilt OC) with
 # LineException(404, ...) -- SquareErrorCode.NOT_FOUND, the same code LINE
-# uses for "you are not a member of this chat". _init_token used to just log
-# that and let the caller retry forever, as fast as the network allowed (it
-# swallowed its own exception, so run()'s except-and-backoff never even saw
-# it). It now tries rejoining the chat once before giving up.
+# uses for "you are not a member of this chat". ChatWorker has no app-level
+# context (a display name to join with, whether this chat is worth rejoining
+# at all, ...), so it does not react to this -- or any other error -- itself.
+# It reports every failure through on_error(chat_mid, exception) and keeps
+# retrying with backoff; deciding what a failure means and what to do about
+# it (rejoin via client.square.joinSquare, stop watching, alert someone) is
+# entirely up to whoever registers that callback.
 
 
 def _not_found():
     return LineException(404, "このオープンチャットのメンバーではありません。")
 
 
-def test_not_found_error_triggers_a_rejoin_that_recovers(client):
-    calls = []
+def test_a_fetch_failure_is_reported_through_on_error(client):
+    client.square.fetchSquareChatEvents = lambda *a, **kw: (_ for _ in ()).throw(_not_found())
+    seen = []
 
-    def fetch(*a, **kw):
-        calls.append("fetch")
-        if len(calls) == 1:
-            raise _not_found()
-        return _Response(sync_token="TOK1")
-
-    client.square.fetchSquareChatEvents = fetch
-    client.square.joinSquareChat = lambda chat_mid: calls.append(("join", chat_mid))
-
-    worker = ChatWorker(client, CHAT, queue.Queue(), client.token_manager)
+    worker = ChatWorker(
+        client, CHAT, queue.Queue(), client.token_manager,
+        on_error=lambda chat_mid, exc: seen.append((chat_mid, exc)),
+    )
     worker._init_token()
 
-    assert calls == ["fetch", ("join", CHAT), "fetch"]
-    assert worker.sync_token == "TOK1"
-    assert worker._running is False  # never started via run(); untouched
+    assert len(seen) == 1
+    reported_chat_mid, reported_exc = seen[0]
+    assert reported_chat_mid == CHAT
+    assert isinstance(reported_exc, LineException) and reported_exc.code == 404
 
 
-def test_rejoin_failure_gives_up_without_raising(client):
-    client.square.fetchSquareChatEvents = lambda *a, **kw: (_ for _ in ()).throw(_not_found())
-    client.square.joinSquareChat = lambda chat_mid: (_ for _ in ()).throw(RuntimeError("nope"))
-
-    worker = ChatWorker(client, CHAT, queue.Queue(), client.token_manager)
-    worker._running = True  # simulate run() having started it
-
-    worker._init_token()  # must not raise
-
-    assert worker.sync_token is None
-    assert worker._running is False  # stop() was called: this chat is done
-
-
-def test_still_not_found_after_rejoin_gives_up(client):
-    client.square.fetchSquareChatEvents = lambda *a, **kw: (_ for _ in ()).throw(_not_found())
-    client.square.joinSquareChat = lambda chat_mid: None  # "succeeds" but doesn't help
-
-    worker = ChatWorker(client, CHAT, queue.Queue(), client.token_manager)
-    worker._running = True
-
-    worker._init_token()
-
-    assert worker.sync_token is None
-    assert worker._running is False
-
-
-def test_rejoin_is_attempted_at_most_once(client):
-    calls = []
-    def failing_fetch(*a, **kw):
-        calls.append("fetch")
-        raise _not_found()
-
-    client.square.fetchSquareChatEvents = failing_fetch
-    client.square.joinSquareChat = lambda chat_mid: calls.append("join")
-
-    worker = ChatWorker(client, CHAT, queue.Queue(), client.token_manager)
-    worker._running = True
-    worker._init_token()  # first 404: tries to rejoin, still fails -> gives up
-    assert calls.count("join") == 1
-
-    worker._running = True  # pretend it's still going, to isolate the guard
-    worker._init_token()  # a second 404 must not try to rejoin again
-
-    assert calls.count("join") == 1
-
-
-def test_an_ordinary_error_does_not_trigger_a_rejoin(client):
-    calls = []
+def test_every_error_is_reported_not_just_not_found(client):
+    """on_error is a plain "this fetch failed" signal -- linepy attaches no
+    special meaning to any particular code, 404 included."""
     client.square.fetchSquareChatEvents = lambda *a, **kw: (_ for _ in ()).throw(
         LineException(500, "server error")
     )
-    client.square.joinSquareChat = lambda chat_mid: calls.append(chat_mid)
+    seen = []
+
+    worker = ChatWorker(
+        client, CHAT, queue.Queue(), client.token_manager,
+        on_error=lambda chat_mid, exc: seen.append((chat_mid, exc)),
+    )
+    worker._init_token()
+
+    assert len(seen) == 1 and seen[0][0] == CHAT
+
+
+def test_chat_worker_never_calls_join_itself(client):
+    """The recovery decision belongs to the application, not the library."""
+    client.square.fetchSquareChatEvents = lambda *a, **kw: (_ for _ in ()).throw(_not_found())
+    join_calls = []
+    client.square.joinSquare = lambda **kw: join_calls.append(kw)
+    client.square.joinSquareChat = lambda chat_mid: join_calls.append(chat_mid)
+
+    worker = ChatWorker(client, CHAT, queue.Queue(), client.token_manager)
+    worker._init_token()
+
+    assert join_calls == []
+
+
+def test_chat_worker_keeps_retrying_after_a_reported_failure(client):
+    """on_error is purely informational -- the worker itself never gives up
+    (that decision, too, belongs to the caller: e.g. remove_watched_chat)."""
+    client.square.fetchSquareChatEvents = lambda *a, **kw: (_ for _ in ()).throw(_not_found())
 
     worker = ChatWorker(client, CHAT, queue.Queue(), client.token_manager)
     worker._running = True
 
     worker._init_token()
 
-    assert calls == []
-    assert worker._running is True  # not a membership problem -- keep going
+    assert worker.sync_token is None
+    assert worker._running is True
 
 
-def test_fetch_once_backs_off_after_a_failed_init_that_keeps_retrying(client, monkeypatch):
-    """The tight-loop bug: _init_token swallowed its exception, so a
-    persistent non-membership failure spun with no delay at all."""
+def test_on_error_raising_does_not_crash_the_worker(client):
+    client.square.fetchSquareChatEvents = lambda *a, **kw: (_ for _ in ()).throw(_not_found())
+
+    def bad_handler(chat_mid, exc):
+        raise RuntimeError("the application's own bug, not linepy's problem")
+
+    worker = ChatWorker(
+        client, CHAT, queue.Queue(), client.token_manager, on_error=bad_handler
+    )
+
+    worker._init_token()  # must not propagate bad_handler's exception
+
+
+def test_fetch_once_backs_off_after_a_failed_init(client, monkeypatch):
+    """The tight-loop bug: _init_token used to swallow its exception with no
+    delay at all, so a persistent failure spun as fast as the network
+    allowed -- run()'s own except-and-backoff around _fetch_once() never
+    even saw it, since _init_token never raised past itself."""
     client.square.fetchSquareChatEvents = lambda *a, **kw: (_ for _ in ()).throw(
         LineException(500, "server error")
     )
     slept = []
-    monkeypatch.setattr(
-        "linepy.realtime.polling.time.sleep", lambda s: slept.append(s)
-    )
+    monkeypatch.setattr("linepy.realtime.polling.time.sleep", lambda s: slept.append(s))
 
     worker = ChatWorker(client, CHAT, queue.Queue(), client.token_manager)
     worker._running = True
-
     worker._fetch_once()
 
     assert slept == [ChatWorker.RETRY_DELAY_SECONDS]
-
-
-def test_fetch_once_does_not_sleep_once_giving_up(client, monkeypatch):
-    """No point backing off right before the thread exits."""
-    client.square.fetchSquareChatEvents = lambda *a, **kw: (_ for _ in ()).throw(_not_found())
-    client.square.joinSquareChat = lambda chat_mid: (_ for _ in ()).throw(RuntimeError("nope"))
-    slept = []
-    monkeypatch.setattr(
-        "linepy.realtime.polling.time.sleep", lambda s: slept.append(s)
-    )
-
-    worker = ChatWorker(client, CHAT, queue.Queue(), client.token_manager)
-    worker._running = True
-
-    worker._fetch_once()
-
-    assert worker._running is False
-    assert slept == []
 
 
 def test_manager_tracks_watched_chats_before_start(client):
@@ -313,3 +288,25 @@ def test_manager_tracks_watched_chats_before_start(client):
 
 def test_manager_stop_is_safe_before_start(client):
     PollingManager(client).stop()
+
+
+def test_manager_threads_on_error_into_new_workers(client):
+    manager = PollingManager(client)
+    handler = lambda chat_mid, exc: None  # noqa: E731 -- identity is what matters
+    manager.on_error = handler
+
+    worker = manager._new_worker(CHAT)
+
+    assert worker.on_error is handler
+
+
+def test_start_accepts_on_error_and_threads_it_through(client):
+    manager = PollingManager(client)
+    handler = lambda chat_mid, exc: None  # noqa: E731
+
+    manager.start(watched_chats=[CHAT], on_error=handler)
+    try:
+        assert manager.on_error is handler
+        assert manager._workers[CHAT].on_error is handler
+    finally:
+        manager.stop()

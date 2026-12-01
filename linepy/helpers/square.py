@@ -84,6 +84,10 @@ class SquareEventData:
     content_type: Optional[int] = None
     reply_message_id: Optional[str] = None
 
+    # スレッド内のメッセージなら、そのスレッドのMID (t始まり)。
+    # 通常チャット直下のメッセージなら None。
+    thread_mid: Optional[str] = None
+
     # Metadata
     mention_data: Optional[Dict[str, Any]] = None
     mention_mids: Optional[List[str]] = None
@@ -107,15 +111,33 @@ class SquareEventData:
             data.square_mid = recv.square_mid
             data.square_chat_mid = recv.square_chat_mid
             data.sender_name = recv.sender_display_name
+            # SquareEventReceiveMessage.thread_mid (field 7) がスレッド内
+            # メッセージかどうかの一次情報。無ければ square_message側の
+            # thread_info.chat_thread_mid にもフォールバックする(実機で
+            # どちらに乗るか両対応しておく)。
+            data.thread_mid = recv.thread_mid
 
             sq_msg = recv.square_message
+            if sq_msg and sq_msg.thread_info and not data.thread_mid:
+                data.thread_mid = sq_msg.thread_info.chat_thread_mid
+
             if sq_msg and sq_msg.message:
                 msg = sq_msg.message
                 data.member_mid = msg.from_
                 data.message_id = msg.id_
                 data.message_text = msg.text
                 data.content_type = int(msg.content_type) if msg.content_type is not None else 0
-                data.reply_message_id = msg.related_message_id
+
+                # related_message_id is shared by FORWARD(0)/AUTO_REPLY(1)/
+                # SUBORDINATE(2)/REPLY(3) relation types (see
+                # Pb1_EnumC13015h6 in linepy.models.generated) -- it is NOT
+                # exclusive to genuine user replies. Only surface it as
+                # reply_message_id when the relation is actually REPLY,
+                # otherwise callers (e.g. line_bot's !make) end up treating
+                # forwarded/auto-reply messages as if the user had replied
+                # to them, pulling in an unrelated message's author/text.
+                if msg.message_relation_type == 3:  # REPLY
+                    data.reply_message_id = msg.related_message_id
 
                 # Mentions
                 if msg.content_metadata and 'MENTION' in msg.content_metadata:
@@ -353,6 +375,8 @@ class SquareHelper:
         text: str,
         relatedMessageId: Optional[str] = None,
         appendRandomId: bool = True,
+        disableNotification: bool = True,
+        contentMetadata: Optional[Dict[str, str]] = None,
     ) -> Any:
         """
         Send a message to a Square chat with optional random ID suffix.
@@ -365,10 +389,34 @@ class SquareHelper:
             text: Message text
             relatedMessageId: Optional message ID to reply to
             appendRandomId: If True, append random ID (default: True)
+            disableNotification: If True (default), tag the message with
+                contentMetadata NOTIFICATION_DISABLED=true so recipients
+                don't get a push notification for it. Bots tend to send
+                often, so this is opt-out rather than opt-in.
+            contentMetadata: Extra contentMetadata to merge in (e.g. for
+                MENTION). disableNotification's key is added on top of
+                this, not instead of it.
 
         Returns:
             SendMessageResponse
         """
+        text, metadata = self._prepare_send(text, appendRandomId, disableNotification, contentMetadata)
+
+        return self.square.sendSquareMessage(
+            squareChatMid=squareChatMid,
+            text=text,
+            contentMetadata=metadata,
+            relatedMessageId=relatedMessageId,
+        )
+
+    @staticmethod
+    def _prepare_send(
+        text: str,
+        appendRandomId: bool,
+        disableNotification: bool,
+        contentMetadata: Optional[Dict[str, str]],
+    ) -> "tuple[str, Dict[str, str]]":
+        """sendMessage/sendThreadMessage共通: ランダムID付与とメタデータ合成"""
         import random
         import string
 
@@ -376,9 +424,46 @@ class SquareHelper:
             random_id = ''.join(random.choices(string.ascii_letters + string.digits, k=8))
             text = f"{text}\n\nid:[{random_id}]"
 
-        return self.square.sendSquareMessage(
-            squareChatMid=squareChatMid,
+        metadata = dict(contentMetadata) if contentMetadata else {}
+        if disableNotification:
+            metadata["NOTIFICATION_DISABLED"] = "true"
+
+        return text, metadata
+
+    def sendThreadMessage(
+        self,
+        squareChatMid: str,
+        threadMid: str,
+        text: str,
+        relatedMessageId: Optional[str] = None,
+        appendRandomId: bool = True,
+        disableNotification: bool = True,
+        contentMetadata: Optional[Dict[str, str]] = None,
+    ) -> Any:
+        """
+        sendMessage() のスレッド版。スレッド内へ返信するときはこちらを使う
+        (通常の sendMessage を使うと、スレッドの外・メインのチャットに
+        送られてしまう)。
+
+        Args:
+            squareChatMid: スレッドが属するチャットのMID
+            threadMid: 送信先スレッドのMID (t始まり, getSquareThreadMid等で取得)
+            text: メッセージ本文
+            relatedMessageId: リプライ先メッセージID(スレッド内リプライ)
+            appendRandomId: sendMessage同様、重複検出回避用のランダムID付与
+            disableNotification: sendMessage同様、デフォルトで通知を抑制
+            contentMetadata: 追加のcontentMetadata
+
+        Returns:
+            SendSquareThreadMessageResponse
+        """
+        text, metadata = self._prepare_send(text, appendRandomId, disableNotification, contentMetadata)
+
+        return self.square.sendSquareThreadMessage(
+            chatMid=squareChatMid,
+            threadMid=threadMid,
             text=text,
+            contentMetadata=metadata,
             relatedMessageId=relatedMessageId,
         )
 

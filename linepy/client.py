@@ -134,10 +134,11 @@ class Client:
         chat_mids: List[str],
         on_event: Optional[Callable] = None,
         fetch_type: int = 2,
+        on_error: Optional[Callable] = None,
     ):
         """Start high-frequency polling (delegates to the base client)."""
         return self.base.start_polling(
-            chat_mids, on_event=on_event, fetch_type=fetch_type
+            chat_mids, on_event=on_event, fetch_type=fetch_type, on_error=on_error
         )
 
     def stop_polling(self):
@@ -146,31 +147,43 @@ class Client:
 
     def login(
         self,
-        auth_token: Optional[str] = None,
+        auth_token: Any = None,
         email: Optional[str] = None,
         password: Optional[str] = None,
         qr: bool = False,
         keep_logged_in: bool = True,
+        v3: Optional[bool] = None,
+        skip_check: bool = False,
     ):
         """
         Login to LINE.
 
         Args:
-            auth_token: Login with auth token
+            auth_token: Login with auth token (string, V3 JSON, dict, or AuthTokenCredential)
             email: Login with email
             password: Login with password
             qr: Login with QR code
             keep_logged_in: Keep logged in (save token)
+            v3: Use v3 login flow (auto-detected if None)
+            skip_check: Skip ``get_profile()`` validation in ``ready()``
         """
         if auth_token:
-            return self.base.login_with_token(auth_token, save=keep_logged_in)
+            return self.base.login_with_token(
+                auth_token, save=keep_logged_in, skip_check=skip_check
+            )
         elif email and password:
-            return self.base.login_with_email(email, password)
+            return self.base.login_with_email(
+                email, password, v3=v3, skip_check=skip_check
+            )
         elif qr:
-            return self.base.login_with_qr(save=keep_logged_in)
+            return self.base.login_with_qr(
+                v3=v3, save=keep_logged_in, skip_check=skip_check
+            )
         else:
             if not self.base.auto_login():
-                return self.base.login_with_qr(save=keep_logged_in)
+                return self.base.login_with_qr(
+                    v3=v3, save=keep_logged_in, skip_check=skip_check
+                )
 
     def login_with_email(
         self,
@@ -178,17 +191,38 @@ class Client:
         password: str,
         pincode: str = "114514",
         e2ee: bool = True,
+        v3: Optional[bool] = None,
+        skip_check: bool = False,
     ) -> str:
         """Login with email/password (delegates to the base client)."""
-        return self.base.login_with_email(email, password, pincode=pincode, e2ee=e2ee)
+        return self.base.login_with_email(
+            email,
+            password,
+            pincode=pincode,
+            e2ee=e2ee,
+            v3=v3,
+            skip_check=skip_check,
+        )
 
-    def login_with_qr(self, v3: Optional[bool] = None, save: bool = True) -> str:
+    def login_with_qr(
+        self,
+        v3: Optional[bool] = None,
+        save: bool = True,
+        skip_check: bool = False,
+    ) -> str:
         """Login with a QR code (delegates to the base client)."""
-        return self.base.login_with_qr(v3=v3, save=save)
+        return self.base.login_with_qr(v3=v3, save=save, skip_check=skip_check)
 
-    def login_with_token(self, auth_token: str, save: bool = True):
+    def login_with_token(
+        self,
+        auth_token: Any,
+        save: bool = True,
+        skip_check: bool = False,
+    ):
         """Login with an existing auth token (delegates to the base client)."""
-        return self.base.login_with_token(auth_token, save=save)
+        return self.base.login_with_token(
+            auth_token, save=save, skip_check=skip_check
+        )
 
     # ========== Profile ==========
 
@@ -272,7 +306,7 @@ class Client:
         Returns:
             Object ID
         """
-        return self._send_media(to, path, "image")
+        return self.base.send_image(to, path)
 
     def send_video(self, to: str, path: str) -> str:
         """
@@ -285,7 +319,7 @@ class Client:
         Returns:
             Object ID
         """
-        return self._send_media(to, path, "video")
+        return self.base.send_video(to, path)
 
     def send_audio(self, to: str, path: str) -> str:
         """
@@ -298,7 +332,7 @@ class Client:
         Returns:
             Object ID
         """
-        return self._send_media(to, path, "audio")
+        return self.base.send_audio(to, path)
 
     def send_file(self, to: str, path: str, filename: Optional[str] = None) -> str:
         """
@@ -312,39 +346,4 @@ class Client:
         Returns:
             Object ID
         """
-        return self._send_media(to, path, "file", filename=filename)
-
-    def _send_media(
-        self,
-        to: str,
-        path: str,
-        content_type: str,
-        filename: Optional[str] = None
-    ) -> str:
-        """Internal media sender.
-
-        Square chats (``m...``) upload plain to OBS; Talk targets (``u...`` /
-        ``c...``) go through E2EE media upload (Phase 2 Step 6).
-        """
-        if to.startswith("m"):
-            return self.base.obs.upload_obj_square_chat(
-                square_chat_mid=to,
-                path_or_bytes=path,
-                content_type=content_type,
-                filename=filename,
-            )
-        if to[:1] in ("u", "c"):
-            if isinstance(path, (bytes, bytearray)):
-                data = bytes(path)
-            else:
-                with open(path, "rb") as f:
-                    data = f.read()
-                if not filename:
-                    import os as _os
-                    filename = _os.path.basename(path)
-            return self.base.obs.upload_media_by_e2ee(
-                data=data, o_type=content_type, to=to, filename=filename
-            )
-        raise NotImplementedError(
-            "Media sending supports Square chats (m...) and Talk (u.../c...) only"
-        )
+        return self.base.send_file(to, path, filename=filename)

@@ -5,9 +5,9 @@ Test module for LINE OC Bot
 !test コマンドで動作確認
 """
 
-from core.base import BaseModule
-from core.context import MessageContext
-from core.storage import Role
+from line_bot.core.base import BaseModule
+from line_bot.core.context import MessageContext
+from line_bot.core.storage import Role
 
 
 class TestModule(BaseModule):
@@ -15,10 +15,12 @@ class TestModule(BaseModule):
     テストモジュール
 
     Commands:
-        !help - ヘルプの表示
         !test - 動作確認と権限表示
         !myid - 自分のMIDを表示
         !stats - 自分の統計を表示
+        !setrole <MID> <role> - 権限を設定（管理者のみ）
+
+    ヘルプ表示は modules/help.py の HelpModule (!help) が一元管理する。
     """
 
     name = "test"
@@ -27,17 +29,25 @@ class TestModule(BaseModule):
     def on_message(self, ctx: MessageContext) -> bool:
         if not ctx.command:
             return False
-        if ctx.command == "help":
-            return self._cmd_help(ctx)
         if ctx.command == "test":
+            if not ctx.require_permission("test.basic"):
+                return True
             return self._cmd_test(ctx)
         elif ctx.command == "myid":
+            if not ctx.require_permission("test.basic"):
+                return True
             return self._cmd_myid(ctx)
         elif ctx.command == "stats":
+            if not ctx.require_permission("test.basic"):
+                return True
             return self._cmd_stats(ctx)
         elif ctx.command == "おっぱいみせて":
+            if not ctx.require_permission("test.basic"):
+                return True
             return self._cmd_oppai(ctx)
-        elif ctx.command == "setrole" and ctx.has_permission(Role.ADMIN):
+        elif ctx.command == "setrole":
+            if not ctx.require_permission("oc.perm.role"):
+                return True
             return self._cmd_setrole(ctx)
 
         return False
@@ -61,37 +71,6 @@ class TestModule(BaseModule):
     def _cmd_oppai(self, ctx: MessageContext) -> bool:
         """!oppai - おっぱい見せて"""
         ctx.reply("""自分のみとけ😆""")
-        return True
-
-    def _cmd_help(self, ctx: MessageContext) -> bool:
-        """!help - ヘルプの表示"""
-        ctx.reply("""
-✅テスト用コマンド
-    !help - ヘルプの表示
-    !test - 動作確認と権限表示
-    !myid - 自分のMIDを表示
-    !stats - 自分の統計を表示
-    !setrole <MID> <role> - 権限を設定（管理者のみ）
-
-✅管理用コマンド
-    !mute <MID|mention>    - ユーザーをミュート（モデレーター以上）
-    !unmute <MID|mention>  - ユーザーをミュート解除（モデレーター以上）
-    !broadcast <text>      - メッセージを全チャットに送信（モデレーター以上）
-    !role <MID|mention> <role> - ユーザーの権限を変更（モデレーター以上）
-
-✅他オプ招待機能
-    !join <ticket> [displayName] [code]
-    !update - 参加待機中のOCをチェックして入室済みならリストに追加
-    !pending - 参加待機中リストを表示
-
-📖 既読チェッカー
-    !rp set    - チェックポイントを設置
-    !rp check  - 最新メッセージの既読者を表示
-    !rp list   - チェックポイント以降の既読者を表示
-    !rp bad    - 既読したが発言していないメンバーを表示
-    !rp reset  - 既読追跡をリセット
-
-        """)
         return True
 
     def _cmd_myid(self, ctx: MessageContext) -> bool:
@@ -127,29 +106,37 @@ class TestModule(BaseModule):
         target_mid = args[0]
         role_name = args[1].lower()
 
-        role_map = {
-            "banned": Role.BANNED,
-            "guest": Role.GUEST,
-            "member": Role.MEMBER,
-            "trusted": Role.TRUSTED,
-            "moderator": Role.MODERATOR,
-            "admin": Role.ADMIN,
-        }
-
-        if role_name not in role_map:
+        new_role = Role.from_name(role_name)
+        if new_role is None:
             ctx.reply(f"❌ 不正な役職: {role_name}")
             return True
 
-        new_role = role_map[role_name]
-
-        # 自分より上の権限は設定不可
-        my_role = ctx.get_role()
-        if new_role >= my_role:
-            ctx.reply("❌ 自分以上の権限は設定できません")
-            return True
-
-        storage = self.bot.get_square_storage(ctx.square_mid)
-        storage.set_role(target_mid, new_role)
+        space = ctx.space
+        if space is not None:
+            ok, reason = space.validate_role_change(
+                actor_mid=ctx.sender_mid,
+                target_mid=target_mid,
+                new_role=new_role,
+            )
+            if not ok:
+                ctx.reply(f"❌ {reason}")
+                return True
+            space.members.set_role(target_mid, new_role)
+            space.audit.record(
+                actor_mid=ctx.sender_mid,
+                actor_name=ctx.sender_name or ctx.sender_mid[:12],
+                scope_kind="oc",
+                scope_id=str(space.square_mid),
+                action="perm.role",
+                detail=f"target={target_mid[:12]} role={new_role.short_name}",
+            )
+        else:
+            my_role = ctx.get_role()
+            if new_role >= my_role and not ctx.is_global_admin():
+                ctx.reply("❌ 自分以上の権限は設定できません")
+                return True
+            storage = self.bot.get_square_storage(ctx.square_mid)
+            storage.set_role(target_mid, new_role)
 
         ctx.reply(f"✅ 権限を設定しました: {new_role.display_name}")
         return True

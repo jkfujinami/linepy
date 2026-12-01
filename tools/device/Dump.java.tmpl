@@ -1,0 +1,154 @@
+// Decrypts a package's androidx EncryptedSharedPreferences file using the
+// AndroidKeyStore master key, run AS THAT APP (via `run-as`) so no root is
+// needed -- the key material never leaves the app's own process.
+//
+// {{PACKAGE}} / {{PREFS_NAME}} are substituted by extract_primary_token.py.
+// See that file for how this gets compiled, pushed and executed.
+import android.util.Base64;
+import java.io.*;
+import java.nio.*;
+import java.security.KeyStore;
+import java.util.*;
+import java.util.regex.*;
+import javax.crypto.Cipher;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+
+public class Dump {
+    static final String FILE =
+        "/data/user/0/{{PACKAGE}}/shared_prefs/{{PREFS_NAME}}.xml";
+    static final String MASTER = "_androidx_security_master_key_";
+    static final String VALUE_KEYSET = "__androidx_security_crypto_encrypted_prefs_value_keyset__";
+    static final String KEY_KEYSET   = "__androidx_security_crypto_encrypted_prefs_key_keyset__";
+
+    public static void main(String[] a) throws Exception {
+        String xml = read(FILE);
+        Map<String,String> m = new LinkedHashMap<>();
+        Matcher mt = Pattern.compile(
+            "<string name=\"([^\"]*)\">([^<]*)</string>", Pattern.DOTALL).matcher(xml);
+        while (mt.find()) m.put(unesc(mt.group(1)), unesc(mt.group(2)));
+
+        byte[] ks = unwrapKeyset(hex(m.get(VALUE_KEYSET)));
+        byte[] keyBlob = tlvBytes(tlvBytes(tlvBytes(ks, 2), 1), 2); // Keyset.key -> key_data -> value(AesGcmKey)
+        byte[] valKey = tlvBytes(keyBlob, 3);
+
+        for (Map.Entry<String,String> e : m.entrySet()) {
+            String name = e.getKey();
+            if (name.equals(VALUE_KEYSET) || name.equals(KEY_KEYSET)) continue;
+            try {
+                byte[] aad = name.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                byte[] ct  = Base64.decode(e.getValue(), Base64.DEFAULT);
+                byte[] pt  = gcm(valKey, ct, aad);
+                String decoded = decodeValue(pt);
+                if (decoded != null) System.out.println("STR:" + decoded);
+            } catch (Throwable t) {
+                // Non-string entries (int/long/float/boolean) or entries this
+                // prefs file doesn't have -- not needed for token extraction.
+            }
+        }
+    }
+
+    // AndroidX value ByteBuffer: int type; then payload. Returns null for
+    // non-STRING types (we only need string-valued entries here).
+    static String decodeValue(byte[] pt) {
+        ByteBuffer b = ByteBuffer.wrap(pt);
+        int type = b.getInt();
+        if (type != 0) return null; // 0 == STRING
+        int len = b.getInt();
+        byte[] s = new byte[len]; b.get(s);
+        return new String(s, java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    static byte[] unwrapKeyset(byte[] encKeyset) throws Exception {
+        byte[] wrapped = tlvBytes(encKeyset, 2);
+        installKeystoreProvider();
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore"); ks.load(null);
+        SecretKey mk = (SecretKey) ks.getKey(MASTER, null);
+        return gcmEmptyAad(mk, wrapped);
+    }
+
+    static byte[] gcm(byte[] key, byte[] ivCt, byte[] aad) throws Exception {
+        Exception last = null;
+        for (int off : new int[]{5, 0, 1}) {  // Tink TINK-prefix(5) or RAW(0/1)
+            try {
+                Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+                c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"),
+                       new GCMParameterSpec(128, ivCt, off, 12));
+                if (aad != null) c.updateAAD(aad);
+                return c.doFinal(ivCt, off + 12, ivCt.length - off - 12);
+            } catch (Exception ex) { last = ex; }
+        }
+        throw last;
+    }
+
+    static byte[] gcmEmptyAad(SecretKey k, byte[] ivCt) throws Exception {
+        Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+        c.init(Cipher.DECRYPT_MODE, k, new GCMParameterSpec(128, ivCt, 0, 12));
+        return c.doFinal(ivCt, 12, ivCt.length - 12);
+    }
+
+    // Bytes of the first length-delimited (wire type 2) protobuf field == fieldNum.
+    static byte[] tlvBytes(byte[] buf, int fieldNum) {
+        int i = 0;
+        while (i < buf.length) {
+            int[] p = {i};
+            long t = readVarintP(buf, p); i = p[0];
+            int field = (int) (t >>> 3), wire = (int) (t & 7);
+            if (wire == 2) {
+                long len = readVarintP(buf, p); i = p[0];
+                if (field == fieldNum) return Arrays.copyOfRange(buf, i, i + (int) len);
+                i += (int) len;
+            } else if (wire == 0) { readVarintP(buf, p); i = p[0]; }
+            else if (wire == 5) { i += 4; }
+            else if (wire == 1) { i += 8; }
+            else throw new RuntimeException("wire " + wire);
+        }
+        throw new RuntimeException("field " + fieldNum + " not found");
+    }
+
+    static long readVarintP(byte[] b, int[] p) {
+        long r = 0; int s = 0, i = p[0];
+        while (true) { int x = b[i++] & 0xff; r |= ((long) (x & 0x7f)) << s; if ((x & 0x80) == 0) break; s += 7; }
+        p[0] = i; return r;
+    }
+
+    static void installKeystoreProvider() {
+        // A bare `app_process` VM doesn't auto-register the AndroidKeyStore
+        // JCA provider the way a normal app process does.
+        String[] cands = {
+            "android.security.keystore2.AndroidKeyStoreProvider",
+            "android.security.keystore.AndroidKeyStoreProvider",
+        };
+        for (String c : cands) {
+            try {
+                Class<?> k = Class.forName(c);
+                try { k.getMethod("install").invoke(null); }
+                catch (NoSuchMethodException nsme) {
+                    java.security.Security.addProvider((java.security.Provider) k.getDeclaredConstructor().newInstance());
+                }
+                return;
+            } catch (Throwable ignored) { /* try next candidate */ }
+        }
+    }
+
+    static byte[] hex(String s) {
+        s = s.trim(); int n = s.length() / 2; byte[] o = new byte[n];
+        for (int i = 0; i < n; i++) o[i] = (byte) Integer.parseInt(s.substring(2 * i, 2 * i + 2), 16);
+        return o;
+    }
+
+    static String read(String f) throws IOException {
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        try (FileInputStream in = new FileInputStream(f)) {
+            byte[] z = new byte[4096]; int r;
+            while ((r = in.read(z)) > 0) o.write(z, 0, r);
+        }
+        return new String(o.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    static String unesc(String s) {
+        return s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+                .replace("&quot;", "\"").replace("&apos;", "'");
+    }
+}
